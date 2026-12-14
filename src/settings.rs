@@ -1,12 +1,12 @@
 use super::*;
 const TRAY: u32 = WM_APP + 42;
-const ISLAND: u8 = 1;
-const BOTTOM: u8 = 2;
-const MEMORY: u8 = 4;
-const PANEL: u8 = 8;
-const GRID_PREFERENCE_SET: u8 = 16;
+const ISLAND: u16 = 1;
+const BOTTOM: u16 = 2;
+const MEMORY: u16 = 4;
+const PANEL: u16 = 8;
+const GRID_PREFERENCE_SET: u16 = 16;
 thread_local! {
- static CONFIG:Cell<u8>=const{Cell::new(ISLAND)};
+ static CONFIG:Cell<u16>=const{Cell::new(ISLAND)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
  static READY:Cell<bool>=const{Cell::new(false)};
 }
@@ -15,9 +15,9 @@ fn file() -> Option<PathBuf> {
         .map(|p| PathBuf::from(p).join("GlowDesk").join("preferences.txt"))
 }
 pub fn smoke() -> bool {
-    std::env::args_os().any(|a| a == "--smoke-test")
+    std::env::args_os().any(|a| a == "--smoke-test" || a == "--idle-test")
 }
-fn save(value: u8) -> bool {
+fn save(value: u16) -> bool {
     if smoke() {
         return true;
     }
@@ -25,7 +25,7 @@ fn save(value: u8) -> bool {
     std::fs::create_dir_all(path.parent().unwrap()).is_ok()
         && std::fs::write(path, value.to_string()).is_ok()
 }
-fn flag(bit: u8) -> bool {
+fn flag(bit: u16) -> bool {
     CONFIG.get() & bit != 0
 }
 pub fn bottom() -> bool {
@@ -75,12 +75,13 @@ unsafe fn attach(h: HWND) {
     );
 }
 pub unsafe fn init(h: HWND) {
+    ROOT.set(h);
     RESTART.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
     if !smoke() {
         CONFIG.set(
             file()
                 .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|s| s.trim().parse::<u8>().ok())
+                .and_then(|s| s.trim().parse::<u16>().ok())
                 .map(|v| {
                     if v & GRID_PREFERENCE_SET == 0 {
                         v | PANEL
@@ -92,16 +93,18 @@ pub unsafe fn init(h: HWND) {
         );
     }
     place(h);
-    SetTimer(h, 5, 5000, None);
+    SetTimer(h, 5, 1000, None);
     attach(h);
     if flag(PANEL) || smoke() {
         board::show(false);
     }
-    if smoke() {
+    if smoke() && !std::env::args_os().any(|arg| arg == "--idle-test") {
         assert_ne!(logo(16), 0);
         assert_ne!(logo(32), 0);
         assert!(READY.get(), "tray unavailable");
         assert!(board::test_panel());
+        panel::test();
+        island::test(h);
         ShowWindow(h, SW_HIDE);
         assert_eq!(IsWindowVisible(h), 0);
         SetTimer(h, 4, 800, None);
@@ -154,22 +157,19 @@ pub unsafe fn settings(h: HWND) {
         &format!("GlowDesk   /   设置   v{VERSION}"),
         MF_GRAYED,
     );
+    item(menu, 27, "设置…", 0);
+    item(menu, 28, "添加新格子", 0);
+    item(menu, 29, "检测更新", 0);
+    item(menu, 0, "", MF_SEPARATOR);
     item(menu, 20, "显示桌面格子", 0);
     item(menu, 25, "隐藏桌面格子", 0);
     item(menu, 26, "重置格子布局", 0);
-    let check = |yes| if yes { MF_CHECKED } else { 0 };
     item(
         menu,
-        PANEL as usize,
-        "启动时显示桌面格子",
-        check(flag(PANEL)),
+        ISLAND as usize,
+        "显示灵动岛",
+        if flag(ISLAND) { MF_CHECKED } else { 0 },
     );
-    item(menu, 21, "登录时自动启动", check(enabled()));
-    item(menu, 0, "", MF_SEPARATOR);
-    item(menu, ISLAND as usize, "显示灵动岛", check(flag(ISLAND)));
-    item(menu, BOTTOM as usize, "停靠屏幕底部", check(bottom()));
-    item(menu, MEMORY as usize, "显示系统内存占用", check(stats()));
-    item(menu, 22, "恢复居中", 0);
     item(
         menu,
         23,
@@ -196,7 +196,14 @@ pub unsafe fn settings(h: HWND) {
     );
     DestroyMenu(menu);
     PostMessageW(h, WM_NULL, 0, 0);
-    match c as u8 {
+    action(c as u16);
+}
+pub unsafe fn action(c: u16) {
+    let h = ROOT.get();
+    match c {
+        27 => panel::open(),
+        28 => board::add(),
+        29 => update::check(),
         20 => board::open(),
         25 => board::hide(),
         26 => board::reset(),
@@ -217,7 +224,7 @@ pub unsafe fn settings(h: HWND) {
         24 => {
             DestroyWindow(h);
         }
-        bit @ (ISLAND | BOTTOM | MEMORY | PANEL) => {
+        bit @ (ISLAND | BOTTOM | MEMORY | PANEL | 32 | 64 | 128 | 256 | 512) => {
             if bit == ISLAND && !READY.get() {
                 notice(h, "托盘暂不可用，已保留灵动岛入口。");
                 return;
@@ -238,11 +245,38 @@ pub unsafe fn settings(h: HWND) {
                     },
                 );
             }
+            if bit == ISLAND || bit == 256 {
+                island::collapse(h);
+            }
             if bit == BOTTOM {
                 place(h)
             }
             InvalidateRect(h, null(), 0);
         }
         _ => {}
+    }
+}
+
+thread_local! {pub static ROOT:Cell<HWND>=const{Cell::new(0)};}
+pub fn guides() -> bool {
+    !flag(32)
+}
+pub fn seconds() -> bool {
+    !flag(64)
+}
+pub fn twelve() -> bool {
+    flag(128)
+}
+pub fn hover() -> bool {
+    !flag(256)
+}
+pub fn eyes() -> bool {
+    !flag(512)
+}
+pub unsafe fn checked(id: u16) -> bool {
+    match id {
+        21 => enabled(),
+        32 | 64 | 256 | 512 => !flag(id),
+        _ => flag(id),
     }
 }
