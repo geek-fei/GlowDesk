@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod catalog;
+mod settings;
 use std::{
     cell::Cell,
     ffi::OsString,
@@ -107,6 +108,8 @@ unsafe fn popup(h: HWND) {
     let groups = catalog::scan(&roots);
     let mut paths = Vec::new();
     item(menu, 0, &format!("浮光桌面    v{VERSION}"), MF_GRAYED);
+    item(menu, 5, "桌面整理与搜索", 0);
+    item(menu, 6, "设置灵动岛与启动项", 0);
     if groups.is_empty() {
         item(menu, 0, "暂无可显示的桌面文件", MF_GRAYED);
     }
@@ -176,6 +179,8 @@ unsafe fn popup(h: HWND) {
             }
         }
         3 => place(h),
+        5 => board::open(),
+        6 => settings::settings(h),
         4 => {
             DestroyWindow(h);
         }
@@ -199,7 +204,11 @@ unsafe fn place(h: HWND) {
         h,
         HWND_TOPMOST,
         (area.left + area.right - w) / 2,
-        area.top + scale(8),
+        if settings::bottom() {
+            area.bottom - scale(8) - b
+        } else {
+            area.top + scale(8)
+        },
         w,
         b,
         SWP_NOACTIVATE,
@@ -249,7 +258,11 @@ unsafe fn paint(h: HWND) {
         );
     };
     draw(6, 36, 0xffc26c, "✦");
-    draw(33, 114, 0xfff7ee, "GlowDesk");
+    if settings::stats() {
+        draw(33, 114, 0xfff7ee, &settings::memory());
+    } else {
+        draw(33, 114, 0xfff7ee, "GlowDesk");
+    }
     let mut t = zeroed();
     GetLocalTime(&mut t);
     let clock = match END.get() {
@@ -266,9 +279,13 @@ unsafe fn paint(h: HWND) {
     EndPaint(h, &ps);
 }
 unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    if settings::handle(h, msg, w, l) {
+        return 0;
+    }
     match msg {
         WM_PAINT => paint(h),
-        WM_LBUTTONUP | WM_RBUTTONUP => popup(h),
+        WM_LBUTTONUP => popup(h),
+        WM_RBUTTONUP => settings::settings(h),
         WM_NCHITTEST => {
             let mut p = POINT {
                 x: l as i16 as i32,
@@ -287,7 +304,10 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
         WM_TIMER => {
             let mut now = zeroed();
             GetLocalTime(&mut now);
-            if END.get().is_none() && now.wSecond > 1 {
+            if END.get().is_none()
+                && (!settings::stats() || now.wSecond % 3 != 0)
+                && now.wSecond > 1
+            {
                 return 0;
             }
             if END.get().is_some_and(|d| d <= Instant::now()) {
@@ -303,6 +323,12 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
     0
 }
 fn main() {
+    if std::env::args_os().any(|arg| arg == "--smoke-test") {
+        std::panic::set_hook(Box::new(|info| {
+            let _ = std::fs::write("smoke-error.log", info.to_string());
+        }));
+    }
+
     unsafe {
         let lock = CreateMutexW(null(), 0, wide(r"Local\GlowDesk.Single").as_ptr());
         if lock != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -334,9 +360,8 @@ fn main() {
             notice(0, "无法创建 GlowDesk 窗口");
             return;
         }
-        place(h);
         SetTimer(h, 1, 1000, None);
-        ShowWindow(h, SW_SHOWNOACTIVATE);
+        settings::init(h);
         if std::env::args_os().any(|arg| arg == "--smoke-test") {
             SetTimer(h, 2, 3000, None);
         }
@@ -347,3 +372,4 @@ fn main() {
         }
     }
 }
+mod board;

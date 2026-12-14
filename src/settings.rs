@@ -1,0 +1,229 @@
+use super::*;
+const TRAY: u32 = WM_APP + 42;
+const ISLAND: u8 = 1;
+const BOTTOM: u8 = 2;
+const MEMORY: u8 = 4;
+const PANEL: u8 = 8;
+thread_local! {
+ static CONFIG:Cell<u8>=const{Cell::new(ISLAND)};
+ static RESTART:Cell<u32>=const{Cell::new(0)};
+ static READY:Cell<bool>=const{Cell::new(false)};
+}
+fn file() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("GlowDesk").join("preferences.txt"))
+}
+fn smoke() -> bool {
+    std::env::args_os().any(|a| a == "--smoke-test")
+}
+fn save(value: u8) -> bool {
+    if smoke() {
+        return true;
+    }
+    let Some(path) = file() else { return false };
+    std::fs::create_dir_all(path.parent().unwrap()).is_ok()
+        && std::fs::write(path, value.to_string()).is_ok()
+}
+fn flag(bit: u8) -> bool {
+    CONFIG.get() & bit != 0
+}
+pub fn bottom() -> bool {
+    flag(BOTTOM)
+}
+pub fn stats() -> bool {
+    flag(MEMORY)
+}
+pub fn memory() -> String {
+    unsafe {
+        use windows_sys::Win32::System::SystemInformation::*;
+        let mut info: MEMORYSTATUSEX = zeroed();
+        info.dwLength = std::mem::size_of_val(&info) as u32;
+        if GlobalMemoryStatusEx(&mut info) != 0 {
+            return format!("RAM {}%", info.dwMemoryLoad);
+        }
+        "GlowDesk".into()
+    }
+}
+unsafe fn tray(h: HWND, action: u32) -> bool {
+    let mut n: NOTIFYICONDATAW = zeroed();
+    n.cbSize = std::mem::size_of_val(&n) as u32;
+    n.hWnd = h;
+    n.uID = 1;
+    n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    n.uCallbackMessage = TRAY;
+    n.hIcon = LoadIconW(0, IDI_APPLICATION);
+    let label = wide("GlowDesk 浮光桌面 | 左键整理 · 右键设置");
+    n.szTip[..label.len()].copy_from_slice(&label);
+    Shell_NotifyIconW(action, &n) != 0
+}
+unsafe fn attach(h: HWND) {
+    let ok = tray(h, NIM_ADD) || tray(h, NIM_MODIFY);
+    READY.set(ok);
+    if ok {
+        KillTimer(h, 3);
+    } else {
+        SetTimer(h, 3, 5000, None);
+    }
+    ShowWindow(
+        h,
+        if ok && !flag(ISLAND) {
+            SW_HIDE
+        } else {
+            SW_SHOWNOACTIVATE
+        },
+    );
+}
+pub unsafe fn init(h: HWND) {
+    RESTART.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
+    if !smoke() {
+        CONFIG.set(
+            file()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(ISLAND),
+        );
+    }
+    place(h);
+    attach(h);
+    if flag(PANEL) || smoke() {
+        board::open();
+    }
+    if smoke() {
+        assert!(READY.get(), "tray unavailable");
+        assert!(board::test_panel());
+        ShowWindow(h, SW_HIDE);
+        assert_eq!(IsWindowVisible(h), 0);
+        SetTimer(h, 4, 800, None);
+    }
+}
+pub unsafe fn handle(h: HWND, m: u32, w: usize, l: isize) -> bool {
+    if m != 0 && m == RESTART.get() {
+        attach(h);
+        return true;
+    }
+    match m {
+        TRAY => {
+            match l as u32 {
+                WM_LBUTTONUP => board::open(),
+                WM_RBUTTONUP => settings(h),
+                _ => {}
+            }
+            true
+        }
+        WM_TIMER if w == 3 => {
+            attach(h);
+            true
+        }
+        WM_TIMER if w == 4 => {
+            KillTimer(h, 4);
+            CONFIG.set(ISLAND | MEMORY);
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            assert_ne!(IsWindowVisible(h), 0);
+            true
+        }
+        WM_DESTROY => {
+            tray(h, NIM_DELETE);
+            false
+        }
+        _ => false,
+    }
+}
+pub unsafe fn settings(h: HWND) {
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        return;
+    }
+    item(
+        menu,
+        0,
+        &format!("GlowDesk   /   设置   v{VERSION}"),
+        MF_GRAYED,
+    );
+    item(menu, 20, "桌面整理与搜索", 0);
+    let check = |yes| if yes { MF_CHECKED } else { 0 };
+    item(
+        menu,
+        PANEL as usize,
+        "启动时打开分类面板",
+        check(flag(PANEL)),
+    );
+    item(menu, 21, "登录时自动启动", check(enabled()));
+    item(menu, 0, "", MF_SEPARATOR);
+    item(menu, ISLAND as usize, "显示灵动岛", check(flag(ISLAND)));
+    item(menu, BOTTOM as usize, "停靠屏幕底部", check(bottom()));
+    item(menu, MEMORY as usize, "显示系统内存占用", check(stats()));
+    item(menu, 22, "恢复居中", 0);
+    item(
+        menu,
+        23,
+        if END.get().is_some() {
+            "停止专注"
+        } else {
+            "专注 25 分钟"
+        },
+        0,
+    );
+    item(menu, 0, "", MF_SEPARATOR);
+    item(menu, 24, "退出 GlowDesk", 0);
+    let mut p = zeroed();
+    GetCursorPos(&mut p);
+    SetForegroundWindow(h);
+    let c = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+        p.x,
+        p.y,
+        0,
+        h,
+        null(),
+    );
+    DestroyMenu(menu);
+    PostMessageW(h, WM_NULL, 0, 0);
+    match c as u8 {
+        20 => board::open(),
+        21 => {
+            if !startup(!enabled()) {
+                notice(h, "无法修改自启，请检查文件路径与权限。")
+            }
+        }
+        22 => place(h),
+        23 => {
+            END.set(if END.get().is_some() {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_secs(1500))
+            });
+            InvalidateRect(h, null(), 0);
+        }
+        24 => {
+            DestroyWindow(h);
+        }
+        bit @ (ISLAND | BOTTOM | MEMORY | PANEL) => {
+            if bit == ISLAND && !READY.get() {
+                notice(h, "托盘暂不可用，已保留灵动岛入口。");
+                return;
+            }
+            let next = CONFIG.get() ^ bit;
+            if !save(next) {
+                notice(h, "无法保存设置。");
+                return;
+            }
+            CONFIG.set(next);
+            if bit == ISLAND {
+                ShowWindow(
+                    h,
+                    if flag(ISLAND) {
+                        SW_SHOWNOACTIVATE
+                    } else {
+                        SW_HIDE
+                    },
+                );
+            }
+            if bit == BOTTOM {
+                place(h)
+            }
+            InvalidateRect(h, null(), 0);
+        }
+        _ => {}
+    }
+}
