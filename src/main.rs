@@ -2,6 +2,7 @@
 mod island;
 mod panel;
 mod settings;
+mod storage;
 mod update;
 use std::{
     cell::Cell,

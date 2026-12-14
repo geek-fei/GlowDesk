@@ -164,6 +164,7 @@ pub unsafe fn settings(h: HWND) {
     item(menu, 20, "显示桌面格子", 0);
     item(menu, 25, "隐藏桌面格子", 0);
     item(menu, 26, "重置格子布局", 0);
+    item(menu, 31, "全部还原到桌面…", 0);
     item(
         menu,
         ISLAND as usize,
@@ -207,6 +208,7 @@ pub unsafe fn action(c: u16) {
         20 => board::open(),
         25 => board::hide(),
         26 => board::reset(),
+        31 => board::restore_all(),
         21 => {
             if !startup(!enabled()) {
                 notice(h, "无法修改自启，请检查文件路径与权限。")

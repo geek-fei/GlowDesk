@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::Store;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 const HEADER: i32 = 44;
@@ -47,10 +48,14 @@ fn append(name: String) -> Rc<Card> {
     c
 }
 fn restore_cards() {
+    let storage = Store::current().ok();
     for i in 0..64 {
-        let Some(data) = layout_file(i).and_then(|p| std::fs::read_to_string(p).ok()) else {
+        let saved = layout_file(i).and_then(|p| std::fs::read_to_string(p).ok());
+        let actual = storage.as_ref().and_then(|st| st.items(i).ok());
+        if saved.is_none() && actual.as_ref().is_none_or(|v| v.is_empty()) {
             continue;
-        };
+        }
+        let data = saved.unwrap_or_default();
         let mut lines = data.lines().skip(1);
         let c = append(lines.next().unwrap_or("我的桌面").into());
         c.slot.set(i);
@@ -63,6 +68,9 @@ fn restore_cards() {
                 .filter(|p| p.is_absolute())
                 .collect(),
         );
+        if let (Some(st), Some(files)) = (&storage, actual) {
+            sync(&c, st, files);
+        }
     }
     if count() == 0 {
         append("我的桌面".into());
@@ -95,18 +103,68 @@ pub unsafe fn rename(i: usize, name: &str) {
     remember(i);
     InvalidateRect(c.hwnd.get(), null(), 0);
 }
+fn sync(c: &Card, st: &Store, files: Vec<PathBuf>) {
+    let mut entries = c.files.borrow_mut();
+    entries.retain(|p| !st.owns(c.slot.get(), p) || files.contains(p));
+    for path in files {
+        if !entries.contains(&path) {
+            entries.push(path)
+        }
+    }
+}
+unsafe fn warn(h: HWND, text: &str) {
+    if settings::smoke() {
+        panic!("{text}")
+    }
+    notice(h, text);
+}
 unsafe fn accept(i: usize, paths: Vec<PathBuf>) {
     let c = card(i);
-    {
-        let mut entries = c.files.borrow_mut();
-        for p in paths {
-            if p.is_absolute() && !entries.contains(&p) {
-                entries.push(p);
+    let h = c.hwnd.get();
+    let Ok(st) = Store::current() else {
+        warn(h, "个人桌面不可用，未移动文件。");
+        return;
+    };
+    let mut failures = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in paths {
+        if !seen.insert(p.clone()) {
+            continue;
+        }
+        match st.take(c.slot.get(), &p) {
+            Ok(dest) => {
+                for j in 0..count() {
+                    let other = card(j);
+                    let had = other.files.borrow().contains(&p);
+                    if had {
+                        other.files.borrow_mut().retain(|old| old != &p);
+                        other.icons.borrow_mut().remove(&p);
+                        remember(j);
+                        InvalidateRect(other.hwnd.get(), null(), 0);
+                    }
+                }
+                c.files.borrow_mut().push(dest);
             }
+            Err(e) => failures.push(format!("{} — {e}", p.display())),
         }
     }
     remember(i);
-    InvalidateRect(c.hwnd.get(), null(), 0);
+    InvalidateRect(h, null(), 0);
+    if !failures.is_empty() {
+        warn(
+            h,
+            &format!(
+                "有 {} 项未移入，原文件保留。\n{}",
+                failures.len(),
+                failures
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )
+    }
 }
 unsafe fn dropped(i: usize, drop: HDROP) {
     let mut paths = Vec::new();
@@ -479,7 +537,7 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
                 w,
                 b,
                 0xd4c9bf,
-                "把文件、文件夹或快捷方式拖到这里",
+                "拖入个人桌面项目以移动收纳",
                 center,
             );
         }
@@ -602,7 +660,16 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
             MF_GRAYED,
         );
         item(m, 1, "打开", 0);
-        item(m, 12, "从格子移除（保留原文件）", 0);
+        if let Ok(st) = Store::current() {
+            if st.owns(c.slot.get(), p) {
+                item(m, 12, "移回桌面", 0);
+            } else {
+                if p.parent() == Some(st.desktop()) {
+                    item(m, 15, "将旧入口的原文件移入格子", 0);
+                }
+                item(m, 12, "移除旧入口（原文件不变）", 0);
+            }
+        }
         item(m, 2, "在资源管理器中定位", 0);
         item(m, 0, "", MF_SEPARATOR);
     }
@@ -650,7 +717,7 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
                 return;
             }
             let prompt = format!(
-                "解散「{}」？将移除 {} 个快捷入口，原文件不受影响。{}",
+                "解散「{}」？共 {} 项。收纳的文件将移回桌面，同名文件自动编号。旧版快捷入口将移除，原文件保留原位。{}",
                 title(i),
                 c.files.borrow().len(),
                 if count() == 1 {
@@ -693,6 +760,12 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
         3 => fold(i, c),
         4 => {
             for j in 0..count() {
+                if let Ok(st) = Store::current() {
+                    let other = card(j);
+                    if let Ok(files) = st.items(other.slot.get()) {
+                        sync(&other, &st, files);
+                    }
+                }
                 card(j).icons.borrow_mut().clear();
                 InvalidateRect(card(j).hwnd.get(), null(), 0);
             }
@@ -711,8 +784,23 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
         }
         10 => panel::open(),
         11 => update::check(),
+        15 => {
+            if let Some(p) = file {
+                accept(i, vec![p])
+            }
+        }
         12 => {
             if let Some(p) = file {
+                let Ok(st) = Store::current() else {
+                    warn(h, "无法访问个人桌面");
+                    return;
+                };
+                if st.owns(c.slot.get(), &p) {
+                    if let Err(e) = st.restore(c.slot.get(), &p) {
+                        warn(h, &format!("未能移回桌面，已保留格子项目。\n{e}"));
+                        return;
+                    }
+                }
                 c.files.borrow_mut().retain(|f| f != &p);
                 c.icons.borrow_mut().remove(&p);
                 remember(i);
@@ -847,7 +935,10 @@ pub unsafe fn test_panel() -> bool {
     add();
     rename(1, "测试格子");
     assert_eq!(title(1), "测试格子");
-    let path = std::env::current_exe().unwrap();
+    let st = Store::current().unwrap();
+    std::fs::create_dir_all(st.desktop()).unwrap();
+    let path = st.desktop().join("测试文件.txt");
+    std::fs::write(&path, "first").unwrap();
     use windows_sys::Win32::System::Memory::*;
     let mut utf16 = path16(&path);
     utf16.extend(path16(&path));
@@ -910,11 +1001,22 @@ pub unsafe fn test_panel() -> bool {
     open();
     assert!(card(0).locked.get());
     assert!(card(1).list.get());
-    assert_eq!(card(1).files.borrow()[0], path);
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&card(1).files.borrow()[0]).unwrap(),
+        "first"
+    );
+    std::fs::write(&path, "second").unwrap();
     dissolve(0);
     assert_eq!(title(0), "测试格子");
     dissolve(0);
     assert_eq!(title(0), "我的桌面");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    let restored = st.desktop().join("测试文件 (2).txt");
+    assert_eq!(std::fs::read_to_string(&restored).unwrap(), "first");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(restored).unwrap();
+    st.cleanup_test();
     hide();
     open();
     if let Some(p) = layout_file(0) {
@@ -1065,8 +1167,57 @@ unsafe fn toggle_lock(i: usize) {
     remember(i);
     InvalidateRect(c.hwnd.get(), null(), 0);
 }
+unsafe fn return_contents(i: usize) -> bool {
+    let c = card(i);
+    let slot = c.slot.get();
+    let h = c.hwnd.get();
+    let result = (|| -> std::io::Result<()> {
+        let st = Store::current()?;
+        let files = st.items(slot)?;
+        sync(&c, &st, files.clone());
+        for p in files {
+            st.restore(slot, &p)?;
+            c.files.borrow_mut().retain(|item| item != &p);
+            c.icons.borrow_mut().remove(&p);
+        }
+        st.finish(slot)
+    })();
+    remember(i);
+    InvalidateRect(h, null(), 0);
+    if let Err(e) = result {
+        warn(
+            h,
+            &format!("还原中断，格子已保留。已经还原的项目在桌面，剩余项目请关闭占用后重试。\n{e}"),
+        );
+        return false;
+    }
+    true
+}
+pub unsafe fn restore_all() {
+    let h = settings::ROOT.get();
+    if MessageBoxW(
+        h,
+        wide("将所有格子中实际收纳的文件移回个人桌面？同名文件自动编号，保留格子和旧版入口。")
+            .as_ptr(),
+        wide("全部还原到桌面").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) != IDYES
+    {
+        return;
+    }
+    open();
+    for i in 0..count() {
+        if !return_contents(i) {
+            return;
+        }
+    }
+    notice(h, "已将格子中收纳的文件移回个人桌面。");
+}
 unsafe fn dissolve(i: usize) {
     let c = card(i);
+    if !return_contents(i) {
+        return;
+    }
     if let Some(p) = layout_file(c.slot.get()) {
         if let Err(e) = std::fs::remove_file(p) {
             if e.kind() != std::io::ErrorKind::NotFound {

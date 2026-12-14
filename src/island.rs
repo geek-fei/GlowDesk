@@ -215,7 +215,7 @@ pub unsafe fn paint(h: HWND) {
     };
     DrawIconEx(
         g.dc,
-        g.s(12),
+        g.s(if settings::eyes() { 12 } else { 24 }),
         g.s(y + 10),
         logo(g.s(22)),
         g.s(22),
@@ -243,8 +243,6 @@ pub unsafe fn paint(h: HWND) {
                 );
             }
         }
-    } else {
-        g.text(40, y, 58, 42, 13, 0xf4f2dd, true, "浮光");
     }
     let mut t = zeroed();
     GetLocalTime(&mut t);
@@ -255,7 +253,16 @@ pub unsafe fn paint(h: HWND) {
         settings::twelve(),
         settings::seconds(),
     );
-    g.text(91, y, 132, 42, 17, 0xc4fac1, true, &time);
+    g.text(
+        if settings::eyes() { 91 } else { 66 },
+        y,
+        132,
+        42,
+        17,
+        0xc4fac1,
+        true,
+        &time,
+    );
     g.text(221, y, 24, 42, 17, 0xffedde, true, "≡");
     if EXPANDED.get() {
         let top = if y == 0 { 42 } else { 0 };
@@ -325,6 +332,12 @@ pub unsafe fn click(h: HWND, l: isize) {
     settings::settings(h);
 }
 pub unsafe fn test(h: HWND) {
+    settings::action(512);
+    assert!(!settings::eyes());
+    UpdateWindow(h);
+    assert!(drag_zone(h, POINT { x: 30, y: 20 }));
+    settings::action(512);
+    assert!(settings::eyes());
     hover(h);
     assert!(EXPANDED.get());
     UpdateWindow(h);
@@ -345,5 +358,7 @@ pub unsafe fn drag_zone(h: HWND, p: POINT) -> bool {
     } else {
         0
     };
-    p.x < 38 * dpi / 96 && p.y >= offset * dpi / 96 && p.y < (offset + 42) * dpi / 96
+    p.x < (if settings::eyes() { 38 } else { 60 }) * dpi / 96
+        && p.y >= offset * dpi / 96
+        && p.y < (offset + 42) * dpi / 96
 }
