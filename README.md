@@ -1,6 +1,10 @@
+<img src="assets/GlowDesk.ico" width="80" alt="GlowDesk">
+
 # GlowDesk · 浮光桌面
 
 Windows x64 桌面图标格子与可选灵动岛。Rust + Win32，免安装。
+
+程序已内嵌 16 至 256 像素的十档图标。EXE、系统托盘、窗口和灵动岛使用同一标志，无需单独下载 ICO。独立 ICO 可用于自定义快捷方式。
 
 ## 开始
 
@@ -18,7 +22,7 @@ Windows x64 桌面图标格子与可选灵动岛。Rust + Win32，免安装。
 | 刷新与隐藏 | 点击标题栏 •••，或右击格子。左击托盘重新显示全部 |
 | 重置 | 右击托盘选择重置格子布局 |
 | 开关 | 右击托盘分别设置启动时显示桌面格子、显示灵动岛、登录时自动启动 |
-| 灵动岛 | 拖动星标移动，右击时钟可设置底部停靠、系统内存显示与 25 分钟专注 |
+| 灵动岛 | 拖动 Logo移动，右击时钟可设置底部停靠、系统内存显示与 25 分钟专注 |
 | 退出与卸载 | 先关闭登录自启，再从托盘退出，移除 EXE。可选清除下列偏好文件 |
 
 程序在 %LOCALAPPDATA%\GlowDesk 下保存 preferences.txt 与 tile-0.txt 至 tile-2.txt。登录自启仅在用户勾选后写入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 的 GlowDesk 值。无后台服务。

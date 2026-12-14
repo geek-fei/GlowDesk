@@ -52,7 +52,7 @@ unsafe fn tray(h: HWND, action: u32) -> bool {
     n.uID = 1;
     n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     n.uCallbackMessage = TRAY;
-    n.hIcon = LoadIconW(0, IDI_APPLICATION);
+    n.hIcon = logo(GetSystemMetrics(SM_CXSMICON));
     let label = wide("GlowDesk 浮光桌面 | 左键整理 · 右键设置");
     n.szTip[..label.len()].copy_from_slice(&label);
     Shell_NotifyIconW(action, &n) != 0
@@ -98,6 +98,8 @@ pub unsafe fn init(h: HWND) {
         board::show(false);
     }
     if smoke() {
+        assert_ne!(logo(16), 0);
+        assert_ne!(logo(32), 0);
         assert!(READY.get(), "tray unavailable");
         assert!(board::test_panel());
         ShowWindow(h, SW_HIDE);

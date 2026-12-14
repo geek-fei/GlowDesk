@@ -184,6 +184,7 @@ pub unsafe fn show(raise: bool) {
             lpfnWndProc: Some(proc),
             hInstance: GetModuleHandleW(null()),
             lpszClassName: class.as_ptr(),
+            hIcon: logo(GetSystemMetrics(SM_CXICON)),
             hCursor: LoadCursorW(0, IDC_ARROW),
             ..zeroed()
         };

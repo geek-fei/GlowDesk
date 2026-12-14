@@ -23,6 +23,16 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "GlowDesk";
 thread_local! {static END:Cell<Option<Instant>>=const{Cell::new(None)};}
+unsafe fn logo(px: i32) -> HICON {
+    LoadImageW(
+        GetModuleHandleW(null()),
+        101usize as *const u16,
+        IMAGE_ICON,
+        px,
+        px,
+        LR_SHARED,
+    )
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -257,7 +267,7 @@ unsafe fn paint(h: HWND) {
             DT_SINGLELINE | DT_CENTER | DT_VCENTER,
         );
     };
-    draw(6, 36, 0xffc26c, "✦");
+    DrawIconEx(dc, s(10), s(9), logo(s(22)), s(22), s(22), 0, 0, DI_NORMAL);
     if settings::stats() {
         draw(33, 114, 0xfff7ee, &settings::memory());
     } else {
@@ -352,6 +362,7 @@ fn main() {
         wc.lpfnWndProc = Some(procedure);
         wc.hInstance = GetModuleHandleW(null());
         wc.lpszClassName = class.as_ptr();
+        wc.hIcon = logo(GetSystemMetrics(SM_CXICON));
         wc.hCursor = LoadCursorW(0, IDC_ARROW);
         RegisterClassW(&wc);
         let h = CreateWindowExW(

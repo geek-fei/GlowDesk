@@ -23,6 +23,7 @@ jobs:
           $base = "GlowDesk-v$version"
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/GlowDesk.exe "dist/$base-windows-x64.exe"
+          Copy-Item assets/GlowDesk.ico "dist/$base.ico"
           git archive --format=zip "--prefix=$base/" -o "dist/$base-source.zip" HEAD
           if ($LASTEXITCODE) { throw "Archive failed" }
           $hashes = Get-ChildItem dist -File | ForEach-Object { (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + "  " + $_.Name }
