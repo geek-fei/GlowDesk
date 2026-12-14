@@ -108,7 +108,7 @@ unsafe fn popup(h: HWND) {
     let groups = catalog::scan(&roots);
     let mut paths = Vec::new();
     item(menu, 0, &format!("浮光桌面    v{VERSION}"), MF_GRAYED);
-    item(menu, 5, "桌面整理与搜索", 0);
+    item(menu, 5, "显示桌面格子", 0);
     item(menu, 6, "设置灵动岛与启动项", 0);
     if groups.is_empty() {
         item(menu, 0, "暂无可显示的桌面文件", MF_GRAYED);
@@ -330,8 +330,20 @@ fn main() {
     }
 
     unsafe {
-        let lock = CreateMutexW(null(), 0, wide(r"Local\GlowDesk.Single").as_ptr());
+        let lock = CreateMutexW(
+            null(),
+            0,
+            wide(if settings::smoke() {
+                r"Local\GlowDesk.Smoke"
+            } else {
+                r"Local\GlowDesk.Single"
+            })
+            .as_ptr(),
+        );
         if lock != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
+            if settings::smoke() {
+                std::process::exit(2)
+            }
             return;
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);

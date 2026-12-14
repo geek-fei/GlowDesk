@@ -4,6 +4,7 @@ const ISLAND: u8 = 1;
 const BOTTOM: u8 = 2;
 const MEMORY: u8 = 4;
 const PANEL: u8 = 8;
+const GRID_PREFERENCE_SET: u8 = 16;
 thread_local! {
  static CONFIG:Cell<u8>=const{Cell::new(ISLAND)};
  static RESTART:Cell<u32>=const{Cell::new(0)};
@@ -13,7 +14,7 @@ fn file() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|p| PathBuf::from(p).join("GlowDesk").join("preferences.txt"))
 }
-fn smoke() -> bool {
+pub fn smoke() -> bool {
     std::env::args_os().any(|a| a == "--smoke-test")
 }
 fn save(value: u8) -> bool {
@@ -80,13 +81,21 @@ pub unsafe fn init(h: HWND) {
             file()
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .and_then(|s| s.trim().parse::<u8>().ok())
-                .unwrap_or(ISLAND),
+                .map(|v| {
+                    if v & GRID_PREFERENCE_SET == 0 {
+                        v | PANEL
+                    } else {
+                        v
+                    }
+                })
+                .unwrap_or(ISLAND | PANEL),
         );
     }
     place(h);
+    SetTimer(h, 5, 5000, None);
     attach(h);
     if flag(PANEL) || smoke() {
-        board::open();
+        board::show(false);
     }
     if smoke() {
         assert!(READY.get(), "tray unavailable");
@@ -121,6 +130,10 @@ pub unsafe fn handle(h: HWND, m: u32, w: usize, l: isize) -> bool {
             assert_ne!(IsWindowVisible(h), 0);
             true
         }
+        WM_TIMER if w == 5 => {
+            board::refresh();
+            true
+        }
         WM_DESTROY => {
             tray(h, NIM_DELETE);
             false
@@ -139,12 +152,14 @@ pub unsafe fn settings(h: HWND) {
         &format!("GlowDesk   /   设置   v{VERSION}"),
         MF_GRAYED,
     );
-    item(menu, 20, "桌面整理与搜索", 0);
+    item(menu, 20, "显示桌面格子", 0);
+    item(menu, 25, "隐藏桌面格子", 0);
+    item(menu, 26, "重置格子布局", 0);
     let check = |yes| if yes { MF_CHECKED } else { 0 };
     item(
         menu,
         PANEL as usize,
-        "启动时打开分类面板",
+        "启动时显示桌面格子",
         check(flag(PANEL)),
     );
     item(menu, 21, "登录时自动启动", check(enabled()));
@@ -181,6 +196,8 @@ pub unsafe fn settings(h: HWND) {
     PostMessageW(h, WM_NULL, 0, 0);
     match c as u8 {
         20 => board::open(),
+        25 => board::hide(),
+        26 => board::reset(),
         21 => {
             if !startup(!enabled()) {
                 notice(h, "无法修改自启，请检查文件路径与权限。")
@@ -203,7 +220,7 @@ pub unsafe fn settings(h: HWND) {
                 notice(h, "托盘暂不可用，已保留灵动岛入口。");
                 return;
             }
-            let next = CONFIG.get() ^ bit;
+            let next = (CONFIG.get() ^ bit) | GRID_PREFERENCE_SET;
             if !save(next) {
                 notice(h, "无法保存设置。");
                 return;
