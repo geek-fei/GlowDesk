@@ -1,0 +1,36 @@
+name: GlowDesk release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check version, test and build
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages[0].version
+          if ("v$version" -cne $env:GITHUB_REF_NAME) { throw "Tag/version mismatch" }
+          cargo test --locked
+          if ($LASTEXITCODE) { throw "Tests failed" }
+          cargo build --locked --release
+          if ($LASTEXITCODE) { throw "Build failed" }
+          $base = "GlowDesk-v$version"
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/GlowDesk.exe "dist/$base-windows-x64.exe"
+          git archive --format=zip "--prefix=$base/" -o "dist/$base-source.zip" HEAD
+          if ($LASTEXITCODE) { throw "Archive failed" }
+          $hashes = Get-ChildItem dist -File | ForEach-Object { (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + "  " + $_.Name }
+          $hashes | Set-Content "dist/$base-SHA256SUMS.txt" -Encoding ascii
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem dist -File).FullName
+          gh release create $env:GITHUB_REF_NAME @files --verify-tag --title "GlowDesk $env:GITHUB_REF_NAME · 浮光桌面" --notes-file RELEASE.md
