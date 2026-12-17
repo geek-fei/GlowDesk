@@ -1,8 +1,82 @@
 use super::*;
+use placement::Edge;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+#[derive(Clone, Copy)]
+struct Drag {
+    original: placement::Position,
+    start: POINT,
+    grab: i32,
+    active: bool,
+}
+const SIDE: i32 = 36;
+fn side() -> bool {
+    placement::current().edge.side()
+}
+fn dimensions(dpi: i32) -> (i32, i32) {
+    let (w, b) = if side() { (SIDE, HEIGHT) } else { (SMALL, BAR) };
+    (w * dpi / 96, b * dpi / 96)
+}
+fn header(width: i32, height: i32) -> (i32, i32) {
+    if FRAME.get() >= 9 && width >= 280 {
+        return (6, 0);
+    }
+    match placement::current().edge {
+        Edge::Left => (SIDE / 2 - 23, 2),
+        Edge::Right => (width - SIDE / 2 - 23, 2),
+        Edge::Top => ((width - SMALL) / 2, 0),
+        Edge::Bottom => ((width - SMALL) / 2, height - BAR),
+    }
+}
+#[derive(Clone, Copy)]
+struct Motion {
+    cursor: POINT,
+    last: Instant,
+    sample: Instant,
+    glow: f32,
+    speed: f32,
+    stretch: f32,
+    velocity: f32,
+}
+impl Motion {
+    fn new(cursor: POINT, now: Instant) -> Self {
+        Self {
+            cursor,
+            last: now,
+            sample: now,
+            glow: 0.,
+            speed: 0.,
+            stretch: 0.,
+            velocity: 0.,
+        }
+    }
+    fn advance(&mut self, now: Instant, inside: bool, dragging: bool) {
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.04);
+        self.last = now;
+        let visibility = if inside && !dragging { 1. } else { 0. };
+        self.glow += (visibility - self.glow) * (1. - (-dt * 20.).exp());
+        if (visibility - self.glow).abs() < 0.005 {
+            self.glow = visibility;
+        }
+        self.speed *= (-dt * 10.).exp();
+        let target = if dragging {
+            0.035 + 0.15 * self.speed.min(1.)
+        } else {
+            0.
+        };
+        self.velocity += ((target - self.stretch) * 380. - self.velocity * 24.) * dt;
+        self.stretch = (self.stretch + self.velocity * dt).clamp(-0.015, 0.19);
+        if !dragging && self.stretch.abs() < 0.001 && self.velocity.abs() < 0.025 {
+            self.stretch = 0.;
+            self.velocity = 0.;
+        }
+    }
+}
 thread_local! {
+ static MOTION:Cell<Option<Motion>>=const{Cell::new(None)};
+ static FRAME:Cell<i32>=const{Cell::new(0)};
+ static DRAG:Cell<Option<Drag>>=const{Cell::new(None)};
  static EXPANDED:Cell<bool>=const{Cell::new(false)};
- static CLOSED:Cell<bool>=const{Cell::new(false)};
- static COUNTER:Cell<u8>=const{Cell::new(0)};
+ static EYES:Cell<Option<Gaze>>=const{Cell::new(None)};
 }
 pub struct Canvas {
     pub dc: HDC,
@@ -119,26 +193,80 @@ impl Drop for Canvas {
         }
     }
 }
-unsafe fn resize(h: HWND, expanded: bool, reset: bool) {
-    let s = |n: i32| n * GetDpiForWindow(h) as i32 / 96;
-    let mut a: RECT = zeroed();
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut a as *mut RECT).cast(), 0);
-    let mut r: RECT = zeroed();
-    GetWindowRect(h, &mut r);
-    let w = s(256);
-    let b = s(if expanded { 184 } else { 42 });
-    let x = if reset {
-        (a.left + a.right - w) / 2
+const SMALL: i32 = 244;
+pub const LARGE: i32 = 392;
+const BAR: i32 = 34;
+const HEIGHT: i32 = 154;
+const STEPS: i32 = 10;
+unsafe fn body_dpi(h: HWND) -> i32 {
+    (GetDpiForWindow(h) as i32 * theme::body().size + 50) / 100
+}
+fn gap(dpi: i32) -> i32 {
+    if theme::body().notch {
+        0
     } else {
-        r.left
+        6 * dpi / 96
+    }
+}
+fn thin() -> bool {
+    theme::body().minimal && FRAME.get() == 0
+}
+unsafe fn resize(h: HWND) {
+    let s = |n: i32| n * body_dpi(h) / 96;
+    let a = placement::area();
+    let f = FRAME.get();
+    let ease = f * f * (3 * STEPS - 2 * f);
+    let p = placement::current();
+    let (cw, ch) = dimensions(body_dpi(h));
+    let (left, top) = placement::origin(p, a, cw, ch, gap(body_dpi(h)));
+    let no_pages = pages::current().is_none();
+    let (w, b) = if no_pages {
+        if side() {
+            (cw, ch)
+        } else {
+            (s(SMALL + (300 - SMALL) * ease / 1000), ch)
+        }
+    } else if side() {
+        (s(SIDE + (LARGE - SIDE) * ease / 1000), ch)
+    } else {
+        (
+            s(SMALL + (LARGE - SMALL) * ease / 1000),
+            s(BAR + (HEIGHT - BAR) * ease / 1000),
+        )
     };
-    let y = match (reset, settings::bottom()) {
-        (true, true) => a.bottom - b - s(8),
-        (true, false) => a.top + s(8),
-        (false, true) => r.bottom - b,
-        _ => r.top,
+    let stretch = MOTION.get().map_or(0., |m| m.stretch) * (1. - f as f32 / STEPS as f32);
+    let extra = if side() {
+        (ch as f32 * stretch).round() as i32
+    } else {
+        (cw as f32 * stretch).round() as i32
     };
-    EXPANDED.set(expanded);
+    let (w, b) = if side() {
+        (w, b + extra)
+    } else {
+        (w + extra, b)
+    };
+    let (w, b) = if theme::body().minimal {
+        let thickness = s(4) + (s(if side() { SIDE } else { BAR }) - s(4)) * ease / 1000;
+        if side() {
+            (w - cw + thickness, b)
+        } else {
+            (w, b - ch + thickness)
+        }
+    } else {
+        (w, b)
+    };
+    let x = match p.edge {
+        Edge::Left => left,
+        Edge::Right => left + cw - w,
+        _ => left - (w - cw) / 2,
+    };
+    let y = if side() {
+        top - extra / 2
+    } else if settings::bottom() {
+        top + ch - b
+    } else {
+        top
+    };
     SetWindowPos(
         h,
         HWND_TOPMOST,
@@ -146,192 +274,1199 @@ unsafe fn resize(h: HWND, expanded: bool, reset: bool) {
         y.clamp(a.top, (a.bottom - b).max(a.top)),
         w,
         b,
-        SWP_NOACTIVATE,
+        SWP_NOACTIVATE | if panel::active() { SWP_NOZORDER } else { 0 },
     );
-    SetWindowRgn(h, CreateRoundRectRgn(0, 0, w + 1, b + 1, s(40), s(40)), 1);
+    let radius = s(34 + if no_pages { 0 } else { f * 2 });
+    let r = radius / 2;
+    let mut bounds = (0, 0, w + 1, b + 1);
+    if theme::body().notch {
+        match p.edge {
+            Edge::Left => bounds.0 -= r,
+            Edge::Top => bounds.1 -= r,
+            Edge::Right => bounds.2 += r,
+            Edge::Bottom => bounds.3 += r,
+        }
+    }
+    SetWindowRgn(
+        h,
+        CreateRoundRectRgn(bounds.0, bounds.1, bounds.2, bounds.3, radius, radius),
+        1,
+    );
     InvalidateRect(h, null(), 0);
 }
 pub unsafe fn place(h: HWND) {
     KillTimer(h, 7);
-    resize(h, false, true);
+    FRAME.set(0);
+    EXPANDED.set(false);
+    resize(h);
+}
+pub unsafe fn pages_changed(h: HWND) {
+    if FRAME.get() > 0 {
+        resize(h);
+    }
 }
 pub unsafe fn collapse(h: HWND) {
     KillTimer(h, 7);
-    if EXPANDED.get() {
-        resize(h, false, false)
+    EXPANDED.set(false);
+    if FRAME.replace(0) > 0 {
+        resize(h);
     }
 }
 pub unsafe fn hover(h: HWND) {
-    if !EXPANDED.get() && settings::hover() {
-        resize(h, true, false);
-        SetTimer(h, 7, 150, None);
+    if DRAG.get().is_none() && !EXPANDED.get() && (settings::hover() || thin()) {
+        EXPANDED.set(true);
+        SetTimer(h, 7, 15, None);
     }
 }
+pub unsafe fn press(h: HWND, l: isize) {
+    let local = POINT {
+        x: l as i16 as i32,
+        y: (l >> 16) as i16 as i32,
+    };
+    if !drag_zone(h, local) {
+        return;
+    }
+    let mut start = local;
+    if ClientToScreen(h, &mut start) == 0 {
+        return;
+    }
+    let p = placement::current();
+    let dpi = body_dpi(h);
+    let (w, b) = dimensions(dpi);
+    let (x, y) = placement::origin(p, placement::area(), w, b, gap(dpi));
+    SetForegroundWindow(h);
+    SetCapture(h);
+    if GetCapture() == h {
+        KillTimer(h, 7);
+        DRAG.set(Some(Drag {
+            original: p,
+            start,
+            grab: p.edge.axis(start) - if side() { y } else { x },
+            active: false,
+        }));
+    }
+}
+pub unsafe fn pointer(h: HWND) {
+    let mut pt = zeroed();
+    if GetCursorPos(&mut pt) == 0 {
+        return;
+    }
+    let now = Instant::now();
+    let previous = MOTION.get();
+    let mut m = previous.unwrap_or_else(|| Motion::new(pt, now));
+    if previous.is_none() || now.duration_since(m.sample).as_millis() > 160 {
+        SetTimer(h, 10, 16, None);
+    }
+    if DRAG.get().is_some() {
+        let axis = placement::current().edge;
+        let dt = now.duration_since(m.sample).as_secs_f32().max(0.008);
+        let speed = (axis.axis(pt) - axis.axis(m.cursor)).abs() as f32 * 96.
+            / GetDpiForWindow(h) as f32
+            / dt;
+        m.speed = m.speed.max((speed / 1400.).min(1.));
+    }
+    if pt.x != m.cursor.x || pt.y != m.cursor.y {
+        m.sample = now;
+        m.cursor = pt;
+    }
+    MOTION.set(Some(m));
+    if let Some(drag) = DRAG.get() {
+        move_to(h, drag, pt);
+    } else {
+        hover(h);
+    }
+}
+pub unsafe fn animate_motion(h: HWND) {
+    let Some(mut m) = MOTION.get() else {
+        return;
+    };
+    let now = Instant::now();
+    let mut pt = zeroed();
+    let inside = GetCursorPos(&mut pt) != 0 && WindowFromPoint(pt) == h;
+    let dragging = DRAG.get().is_some_and(|d| d.active);
+    let old = m;
+    m.advance(now, inside, dragging);
+    MOTION.set(Some(m));
+    if (m.stretch * 240.).round() != (old.stretch * 240.).round() {
+        resize(h);
+    } else if m.glow != old.glow
+        || (inside && !dragging && now.duration_since(m.sample).as_millis() < 45)
+    {
+        InvalidateRect(h, null(), 0);
+    }
+    if inside
+        && !dragging
+        && m.stretch == 0.
+        && m.glow == 1.
+        && now.duration_since(m.sample).as_millis() > 160
+    {
+        SetTimer(h, 10, 90, None);
+    } else if !inside && old.glow == 1. {
+        SetTimer(h, 10, 16, None);
+    }
+    if !dragging && m.stretch == 0. && m.glow == 0. && !inside {
+        KillTimer(h, 10);
+        MOTION.set(None);
+    }
+}
+#[test]
+fn motion_settles() {
+    let start = Instant::now();
+    let mut m = Motion::new(POINT { x: 0, y: 0 }, start);
+    m.speed = 1.;
+    for i in 1..=6 {
+        m.advance(start + Duration::from_millis(16 * i), false, true);
+    }
+    assert!(m.stretch > 0.04);
+    for i in 7..=80 {
+        m.advance(start + Duration::from_millis(16 * i), false, false);
+    }
+    assert_eq!(m.stretch, 0.);
+}
+unsafe fn move_to(h: HWND, mut drag: Drag, pt: POINT) {
+    let dpi = body_dpi(h);
+    if !drag.active && (pt.x - drag.start.x).abs().max((pt.y - drag.start.y).abs()) < 4 * dpi / 96 {
+        return;
+    }
+    let first = !drag.active;
+    drag.active = true;
+    let (area, edge, crossed) = placement::drag_area(pt, dpi);
+    let length = (if edge.side() { HEIGHT } else { SMALL }) * dpi / 96;
+    let mut p = placement::current();
+    if edge != p.edge || crossed {
+        drag.grab = length / 2;
+    }
+    p.edge = edge;
+    p = placement::slide(p, area, edge.axis(pt) - drag.grab, length, gap(dpi), true);
+    DRAG.set(Some(drag));
+    if first || p != placement::current() {
+        placement::preview(p);
+        place(h);
+    }
+    SetCursor(LoadCursorW(
+        0,
+        if edge.side() { IDC_SIZENS } else { IDC_SIZEWE },
+    ));
+}
+unsafe fn finish_drag(h: HWND, commit: bool) -> bool {
+    let Some(drag) = DRAG.take() else {
+        return false;
+    };
+    if GetCapture() == h {
+        ReleaseCapture();
+    }
+    SetCursor(LoadCursorW(0, IDC_ARROW));
+    if commit && drag.active {
+        placement::apply(placement::current());
+    } else {
+        placement::preview(drag.original);
+        place(h);
+    }
+    panel::refresh_position();
+    true
+}
+pub unsafe fn cancel(h: HWND) {
+    finish_drag(h, false);
+}
+pub unsafe fn nudge(delta: i32) {
+    let dpi = body_dpi(settings::ROOT.get());
+    let a = placement::area();
+    let p = placement::current();
+    let (w, b) = dimensions(dpi);
+    let pad = gap(dpi);
+    let (x, y) = placement::origin(p, a, w, b, pad);
+    let (axis, length) = if side() { (y, b) } else { (x, w) };
+    placement::apply(placement::slide(
+        p,
+        a,
+        axis + delta * dpi / 96,
+        length,
+        pad,
+        false,
+    ));
+}
 pub unsafe fn poll(h: HWND) {
+    if DRAG.get().is_some() {
+        return;
+    }
     let mut p = zeroed();
     GetCursorPos(&mut p);
-    if WindowFromPoint(p) != h {
-        collapse(h);
+    let inside = WindowFromPoint(p) == h;
+    if EXPANDED.replace(inside) != inside {
+        SetTimer(h, 7, 15, None);
+    }
+    let f = (FRAME.get() + if inside { 1 } else { -1 }).clamp(0, STEPS);
+    if FRAME.replace(f) != f {
+        resize(h);
+    }
+    if f == 0 {
+        KillTimer(h, 7);
+    } else if f == STEPS {
+        SetTimer(h, 7, 100, None);
     }
 }
 pub unsafe fn tick(h: HWND) {
     if IsWindowVisible(h) == 0 {
         return;
     }
-    let n = (COUNTER.get() + 1) % 5;
-    COUNTER.set(n);
-    if n == 0 && settings::eyes() {
-        CLOSED.set(true);
-        SetTimer(h, 8, 125, None);
+    if settings::music() {
+        media::request(h, media::Command::Refresh);
     }
     InvalidateRect(h, null(), 0);
 }
-pub unsafe fn blink(h: HWND) {
-    KillTimer(h, 8);
-    CLOSED.set(false);
-    InvalidateRect(h, null(), 0);
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+struct Face {
+    smile: f32,
+    heart: f32,
+    sleep: f32,
+    wink: f32,
+    focus: f32,
+    bob: f32,
+    music: f32,
+    mic: f32,
+    mouth: f32,
+    lean: f32,
 }
-fn clock(hr: u16, min: u16, sec: u16, twelve: bool, seconds: bool) -> String {
-    let mut result = format!(
-        "{:02}:{:02}",
-        if twelve { (hr + 11) % 12 + 1 } else { hr },
-        min
-    );
-    if seconds {
-        result.push_str(&format!(":{sec:02}"));
-    }
-    if twelve {
-        result.push_str(if hr < 12 { " AM" } else { " PM" });
-    }
-    result
-}
-pub unsafe fn paint(h: HWND) {
-    let g = Canvas::new(h);
-    g.box_(0, 0, 258, 186, 0, 0x211713);
-    let y = if settings::bottom() && EXPANDED.get() {
-        142
-    } else {
-        0
-    };
-    DrawIconEx(
-        g.dc,
-        g.s(if settings::eyes() { 12 } else { 24 }),
-        g.s(y + 10),
-        logo(g.s(22)),
-        g.s(22),
-        g.s(22),
-        0,
-        0,
-        DI_NORMAL,
-    );
-    if settings::eyes() {
-        let mut p = zeroed();
-        GetCursorPos(&mut p);
-        ScreenToClient(h, &mut p);
-        for x in [50, 68] {
-            if CLOSED.get() {
-                g.box_(x, y + 20, 12, 3, 2, 0xd0fbb0);
+impl Face {
+    fn pose(mode: u16, hover: Option<f32>, music: bool, focus: bool, idle: bool, t: f32) -> Self {
+        let mut face = Self::default();
+        if music {
+            let phase = (t / 15.) as usize % 6;
+            let beat = (t * 6.).sin();
+            face.music = 1.;
+            face.smile = match phase {
+                0 | 3 => 0.95,
+                1 => 0.1,
+                2 => 0.75,
+                4 => 0.45,
+                _ => 1.,
+            };
+            face.mic = if matches!(phase, 0 | 2 | 4) { 1. } else { 0. };
+            face.mouth = if face.mic > 0. {
+                0.55 + 0.45 * (t * 12.).sin().abs()
             } else {
-                g.box_(x, y + 12, 12, 18, 6, 0xedffde);
-                g.box_(
-                    x + 3 + (p.x / g.s(48) - 1).clamp(-2, 2),
-                    y + 17 + (p.y / g.s(23) - 1).clamp(-2, 2),
-                    6,
-                    9,
-                    3,
-                    0x362018,
-                );
+                0.12
+            };
+            face.lean = if phase == 2 {
+                -1.4
+            } else {
+                0.65 * (t * 3.).sin()
+            };
+            face.bob = beat * if phase == 4 { 1.65 } else { 1.0 };
+            return face;
+        }
+        match mode {
+            1 => {}
+            2 => face.smile = 1.,
+            3 => face.heart = 1.,
+            4 => face.sleep = 1.,
+            _ => match hover {
+                Some(v) if v < 0.45 => face.wink = 1.,
+                Some(v) if v < 1.6 => face.smile = 1.,
+                Some(v) if v < 3. => face.heart = 1.,
+                _ if focus => face.focus = 1.,
+                None if idle => face.sleep = 1.,
+                _ => {}
+            },
+        }
+        face.bob = face.music * (t * 6.).sin() * 1.2
+            + face.sleep * (t * 1.9).sin() * 0.8
+            + face.heart * (t * 5.).sin() * 0.65;
+        face
+    }
+    fn approach(&mut self, target: Self, dt: f32) {
+        let blend = 1. - (-dt / 0.08).exp();
+        let mix = |a: f32, b: f32| {
+            if (a - b).abs() < 0.003 {
+                b
+            } else {
+                a + (b - a) * blend
             }
+        };
+        self.smile = mix(self.smile, target.smile);
+        self.heart = mix(self.heart, target.heart);
+        self.sleep = mix(self.sleep, target.sleep);
+        self.wink = mix(self.wink, target.wink);
+        self.focus = mix(self.focus, target.focus);
+        self.music = mix(self.music, target.music);
+        self.mic = mix(self.mic, target.mic);
+        self.mouth = mix(self.mouth, target.mouth);
+        self.lean = mix(self.lean, target.lean);
+        self.bob = mix(self.bob, target.bob);
+    }
+}
+#[test]
+fn reactions() {
+    let pose = |hover, music, focus, idle| Face::pose(0, hover, music, focus, idle, 0.);
+    assert_eq!(pose(Some(0.2), false, false, false).wink, 1.);
+    assert_eq!(pose(Some(1.), false, false, false).smile, 1.);
+    assert_eq!(pose(Some(2.), false, false, false).heart, 1.);
+    assert_eq!(pose(None, true, false, true).music, 1.);
+    assert_eq!(Face::pose(0, Some(0.5), true, false, false, 2.).mic, 1.);
+    assert_eq!(Face::pose(0, None, true, false, false, 16.).mic, 0.);
+    assert_eq!(pose(None, false, true, true).focus, 1.);
+    assert_eq!(pose(None, false, false, true).sleep, 1.);
+    assert_eq!(
+        Face::pose(1, Some(0.), false, true, true, 0.),
+        Face::default()
+    );
+}
+
+#[derive(Clone, Copy)]
+struct Gaze {
+    x: f32,
+    y: f32,
+    open: f32,
+    last: Instant,
+    next_blink: Instant,
+    started: Instant,
+    entered: Option<Instant>,
+    face: Face,
+}
+impl Gaze {
+    fn new(now: Instant) -> Self {
+        Self {
+            x: 0.,
+            y: 0.,
+            open: 1.,
+            last: now,
+            started: now,
+            entered: None,
+            face: Face::default(),
+            next_blink: now + Duration::from_secs(4),
         }
     }
-    let mut t = zeroed();
-    GetLocalTime(&mut t);
-    let time = clock(
-        t.wHour,
-        t.wMinute,
-        t.wSecond,
-        settings::twelve(),
-        settings::seconds(),
+    fn advance(&mut self, now: Instant, dx: f32, dy: f32) -> bool {
+        let dt = now.duration_since(self.last).as_secs_f32();
+        self.last = now;
+        let blend = 1. - (-dt / 0.065).exp();
+        let distance = (dx * dx + dy * dy + 85. * 85.).sqrt();
+        let follow = |old: f32, target: f32| {
+            let v = old + (target - old) * blend;
+            if (target - v).abs() < 0.003 {
+                target
+            } else {
+                v
+            }
+        };
+        let before = (self.x, self.y, self.open);
+        self.x = follow(self.x, dx / distance * 2.2);
+        self.y = follow(self.y, dy / distance * 3.);
+        if now >= self.next_blink {
+            let t = now.duration_since(self.next_blink).as_secs_f32();
+            let phase = if t < 0.08 {
+                1. - t / 0.08
+            } else {
+                ((t - 0.10) / 0.13).clamp(0., 1.)
+            };
+            self.open = phase * phase * (3. - 2. * phase);
+            if t >= 0.23 {
+                self.next_blink = now + Duration::from_secs(5);
+            }
+        }
+        before != (self.x, self.y, self.open)
+    }
+}
+unsafe fn stop_eyes(h: HWND) {
+    if EYES.take().is_some() {
+        KillTimer(h, 8);
+    }
+}
+fn music_face() -> bool {
+    settings::music() && lyrics::enabled(120) && media::playing()
+}
+fn show_eyes() -> bool {
+    !thin() && settings::eyes()
+}
+pub unsafe fn animate_eyes(h: HWND) {
+    if IsWindowVisible(h) == 0 || !show_eyes() {
+        stop_eyes(h);
+        return;
+    }
+    let Some(mut gaze) = EYES.get() else {
+        return;
+    };
+    let mut p = zeroed();
+    let mut r = zeroed();
+    if GetCursorPos(&mut p) == 0 || ScreenToClient(h, &mut p) == 0 || GetClientRect(h, &mut r) == 0
+    {
+        return;
+    }
+    let dpi = body_dpi(h);
+    let (hx, hy) = header(r.right * 96 / dpi, r.bottom * 96 / dpi);
+    let (x, y) = (hx + 23, hy + 17);
+    let now = Instant::now();
+    let dt = now.duration_since(gaze.last).as_secs_f32();
+    if EXPANDED.get() {
+        gaze.entered.get_or_insert(now);
+    } else {
+        gaze.entered = None;
+    }
+    let hover = gaze
+        .entered
+        .map(|start| now.duration_since(start).as_secs_f32());
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut input: LASTINPUTINFO = zeroed();
+    input.cbSize = std::mem::size_of::<LASTINPUTINFO>() as u32;
+    let idle = GetLastInputInfo(&mut input) != 0
+        && windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime)
+            > 60000;
+    let music = music_face();
+    let age = if music {
+        media::clock_seconds().unwrap_or_else(|| now.duration_since(gaze.started).as_secs_f32())
+    } else {
+        now.duration_since(gaze.started).as_secs_f32()
+    };
+    let target = Face::pose(
+        settings::expression(),
+        hover,
+        music,
+        END.get().is_some(),
+        idle,
+        age,
+    );
+    let old = gaze.face;
+    gaze.face.approach(target, dt);
+    let changed = gaze.advance(
+        now,
+        p.x as f32 * 96. / dpi as f32 - x as f32,
+        p.y as f32 * 96. / dpi as f32 - y as f32,
+    );
+    EYES.set(Some(gaze));
+    if changed || old != gaze.face {
+        let rect = RECT {
+            left: (x - 17) * dpi / 96,
+            right: (x + 17) * dpi / 96,
+            top: (y - 14) * dpi / 96,
+            bottom: (y + 14) * dpi / 96,
+        };
+        InvalidateRect(h, &rect, 0);
+    }
+}
+
+// Evaluate the edges at fractional coordinates so small pupil motions survive low DPI.
+pub unsafe fn preview_eyes(g: &Canvas, x: i32, y: i32, mode: u16) {
+    let mut gaze = Gaze::new(Instant::now());
+    gaze.face = Face::pose(
+        mode,
+        if mode == 0 { Some(0.) } else { None },
+        false,
+        false,
+        false,
+        0.,
+    );
+    draw_eyes(g, x, y, gaze);
+}
+unsafe fn draw_eyes(g: &Canvas, x: i32, y: i32, gaze: Gaze) {
+    let colors = theme::current();
+    let w = g.s(34);
+    let h = g.s(28);
+    let scale = g.dpi as f32 / 96.;
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let f = gaze.face;
+    let motion = (1. - f.music) * (1. - f.sleep - f.heart - f.smile).max(0.) * (1. - 0.8 * f.focus);
+    let ink = |edge: f32| (0.5 - edge * scale).clamp(0., 1.);
+    for j in 0..h {
+        for i in 0..w {
+            let cx = (i as f32 + 0.5 - w as f32 / 2.) / scale - f.lean;
+            let cy = (j as f32 + 0.5 - h as f32 / 2.) / scale - f.bob;
+            let right = cx >= 0.;
+            let side = if right { 1. } else { -1. };
+            let px = cx - side * 5.5 - gaze.x * motion;
+            let py = cy - gaze.y * motion * 0.62 + f.music;
+            let wink = if right { f.wink } else { 0. };
+            let arc = (f.smile + f.sleep + wink).min(1.);
+            let open = gaze.open * (1. - arc) * (1. - f.focus * 0.6);
+            let spread = 2.8 * (1. - open);
+            let q = px.clamp(-spread, spread);
+            let curve = (f.smile + wink - f.sleep) * 1.7 * (q * q / 7.84 - 0.45);
+            let bar = (px - q).hypot((py - curve).abs().max(open * 2.45) - open * 2.45);
+            let eye = ink(bar - 1.25 - 0.4 * open) * (1. - f.heart);
+            let blush = ink(((px - side * 1.3) * 0.68).hypot((py - 3.1) * 1.4) - 1.2) * f.smile;
+            let size = 1. + 0.09 * f.bob;
+            let u = px.abs() / size;
+            let v = py / size;
+            let heart = ink((u - 1.55).hypot(v + 1.05) - 2.08)
+                .max(ink((u + v * 0.86 - 3.24).max(-v - 0.4)))
+                * f.heart;
+            let band = ink((cx.hypot(cy * 1.13) - 11.4).abs() - 0.8) * ink(cy + 1.);
+            let pad = ink(((cx.abs() - 11.2).abs() - 0.55)
+                .max(0.)
+                .hypot((cy.abs() - 2.15).max(0.))
+                - 1.65);
+            let phones = band.max(pad) * f.music;
+            let mouth = ink(cx.hypot((cy - 5.1) / (0.38 + f.mouth)) - 1.65) * f.music;
+            let bulb = ink((cx - 5.).hypot(cy - 5.) - 2.35);
+            let shaft =
+                ink(((cx - 5.) * 0.85 - (cy - 5.) * 0.53).abs() - 0.95) * ink((cy - 8.).abs() - 3.);
+            let mic = bulb.max(shaft) * f.mic;
+            let eye = eye.max(mouth).max(shaft * f.mic);
+            let tint = (blush * (1. - f.music) + heart + mic * bulb).min(1.);
+            let bg = (1. - eye - tint - phones).max(0.);
+            let channel = |shift: u32, pink: f32| {
+                let component = |v: u32| ((v >> shift) & 255) as f32;
+                (component(colors.surface) * bg
+                    + component(colors.text) * eye
+                    + tint * pink
+                    + phones * component(colors.accent))
+                .min(255.) as u32
+            };
+            pixels.push(channel(0, 255.) << 16 | channel(8, 100.) << 8 | channel(16, 148.));
+        }
+    }
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    StretchDIBits(
+        g.dc,
+        g.s(x + 6),
+        g.s(y + 3),
+        w,
+        h,
+        0,
+        0,
+        w,
+        h,
+        pixels.as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+
+#[test]
+fn smooth_gaze_and_blink() {
+    let start = Instant::now();
+    let mut gaze = Gaze::new(start);
+    let mut previous = 0.;
+    for i in 1..=8 {
+        assert!(gaze.advance(start + Duration::from_millis(16 * i), 300., 0.));
+        assert!(gaze.x > previous && gaze.x < 2.2);
+        previous = gaze.x;
+    }
+    let blink = gaze.next_blink;
+    for (ms, expected) in [(40, 0.5), (90, 0.), (165, 0.5), (240, 1.)] {
+        gaze.advance(blink + Duration::from_millis(ms), 0., 0.);
+        assert!((gaze.open - expected).abs() < 0.001);
+    }
+}
+fn lunar(year: u16, month: u16, day: u16) -> Option<String> {
+    use chinese_lunisolar_calendar::{LunisolarDate, SolarDate};
+    let d = LunisolarDate::from_solar_date(SolarDate::from_ymd(year, month as u8, day as u8).ok()?)
+        .ok()?;
+    Some(
+        format!("{}{}", d.to_lunar_month(), d.to_lunar_day())
+            .replace('臘', "腊")
+            .replace('閏', "闰"),
+    )
+}
+fn elapsed(n: i64) -> String {
+    format!("{:02}:{:02}", n / 60, n % 60)
+}
+
+unsafe fn cover(g: &Canvas, x: i32, y: i32, size: i32, t: &media::Track) {
+    let Some(bytes) = t
+        .cover
+        .as_ref()
+        .filter(|b| b.len() == (media::SIDE * media::SIDE * 4) as usize)
+    else {
+        for i in 0..size {
+            let shade = i * 100 / size;
+            g.box_(
+                x,
+                y + i,
+                size,
+                1,
+                0,
+                ((239 - shade / 2) << 16 | 72 << 8 | (161 + shade * 8 / 10)) as u32,
+            );
+        }
+        g.text(x, y, size, size, size * 2 / 3, 0xffffff, true, "♫");
+        return;
+    };
+    let mut info: BITMAPINFO = zeroed();
+    let header = &mut info.bmiHeader;
+    header.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    header.biWidth = media::SIDE;
+    header.biHeight = -media::SIDE;
+    header.biPlanes = 1;
+    header.biBitCount = 32;
+    SetStretchBltMode(g.dc, HALFTONE);
+    StretchDIBits(
+        g.dc,
+        g.s(x),
+        g.s(y),
+        g.s(size),
+        g.s(size),
+        0,
+        0,
+        media::SIDE,
+        media::SIDE,
+        bytes.as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+unsafe fn artwork(g: &Canvas, x: i32, y: i32, size: i32, t: &media::Track) {
+    let clip = CreateRoundRectRgn(
+        g.s(x),
+        g.s(y),
+        g.s(x + size) + 1,
+        g.s(y + size) + 1,
+        g.s(size / 2),
+        g.s(size / 2),
+    );
+    SelectClipRgn(g.dc, clip);
+    cover(g, x, y, size, t);
+    SelectClipRgn(g.dc, 0);
+    DeleteObject(clip);
+}
+unsafe fn triangle(g: &Canvas, x: i32, y: i32, d: i32) {
+    let points = [
+        POINT {
+            x: g.s(x),
+            y: g.s(y - 7),
+        },
+        POINT {
+            x: g.s(x + 10 * d),
+            y: g.s(y),
+        },
+        POINT {
+            x: g.s(x),
+            y: g.s(y + 7),
+        },
+    ];
+    let brush = CreateSolidBrush(theme::current().text);
+    let old = SelectObject(g.dc, brush);
+    let pen = SelectObject(g.dc, GetStockObject(NULL_PEN));
+    Polygon(g.dc, points.as_ptr(), 3);
+    SelectObject(g.dc, old);
+    DeleteObject(brush);
+    SelectObject(g.dc, pen);
+}
+unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
+    let colors = theme::current();
+    let lyric = lyrics::line(t, false);
+    let size = if lyrics::enabled(121) { 36 } else { 48 };
+    let text_x = x + 49 + size;
+    artwork(g, x + 39, y + 3, size, t);
+    g.text(
+        text_x,
+        y + 1,
+        303 - size,
+        21,
+        15,
+        colors.text,
+        false,
+        if t.title.is_empty() {
+            "正在播放的媒体"
+        } else {
+            &t.title
+        },
     );
     g.text(
-        if settings::eyes() { 91 } else { 66 },
-        y,
-        132,
-        42,
-        17,
-        0xc4fac1,
-        true,
-        &time,
+        text_x,
+        y + 21,
+        303 - size,
+        18,
+        12,
+        colors.muted,
+        false,
+        if t.artist.is_empty() {
+            "Windows 媒体"
+        } else {
+            &t.artist
+        },
     );
-    g.text(221, y, 24, 42, 17, 0xffedde, true, "≡");
-    if EXPANDED.get() {
-        let top = if y == 0 { 42 } else { 0 };
-        let date = format!(
-            "{} 月 {} 日  周{}",
-            t.wMonth,
-            t.wDay,
-            ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize]
-        );
-        g.text(16, top + 4, 140, 30, 14, 0xffffff, false, &date);
+    if let Some(text) = lyric {
+        let font = if text.chars().count() > 24 { 12 } else { 14 };
+        g.text(x + 37, y + 40, 318, 22, font, colors.text, true, &text);
+    } else if lyrics::enabled(121) {
         g.text(
-            157,
-            top + 4,
-            88,
-            30,
-            13,
-            0xffcc93,
+            x + 37,
+            y + 40,
+            318,
+            22,
+            12,
+            colors.muted,
             true,
-            if settings::stats() {
-                settings::memory()
-            } else {
-                "GlowDesk".into()
-            }
-            .as_str(),
+            lyrics::status(),
         );
-        g.box_(12, top + 41, 232, 39, 12, 0x503929);
-        let focus = END
-            .get()
-            .map(|d| {
-                let n = d.saturating_duration_since(Instant::now()).as_secs();
-                format!("结束专注   {:02}:{:02}", n / 60, n % 60)
-            })
-            .unwrap_or_else(|| "开始专注   ·   25 分钟".into());
-        g.text(12, top + 41, 232, 39, 14, 0xc4fac1, true, &focus);
-        for (x, t) in [(12, "显示格子"), (133, "设置")] {
-            g.box_(x, top + 89, 111, 39, 12, 0x392b26);
-            g.text(x, top + 89, 111, 39, 14, 0xffffff, true, t);
+    }
+    g.box_(x + 39, y + 65, 314, 4, 2, colors.hover);
+    if t.duration > 0 {
+        let width = (314 * t.position / t.duration) as i32;
+        if width > 0 {
+            g.box_(x + 39, y + 65, width, 4, 2, colors.text);
         }
-    } else if END.get().is_some() {
-        g.box_(99, 36, 118, 2, 1, 0xffbb67);
+        g.text(
+            x + 24,
+            y + 77,
+            84,
+            25,
+            12,
+            colors.muted,
+            false,
+            &elapsed(t.position),
+        );
+        g.text(
+            x + 296,
+            y + 77,
+            80,
+            25,
+            12,
+            colors.muted,
+            true,
+            &format!("-{}", elapsed(t.duration - t.position)),
+        );
+    }
+    for d in [-1, 1] {
+        let cx = x + 196 + 50 * d;
+        triangle(g, cx - 9 * d, y + 90, d);
+        triangle(g, cx, y + 90, d);
+    }
+    if t.playing {
+        for dx in [189, 198] {
+            g.box_(x + dx, y + 82, 5, 17, 1, colors.text);
+        }
+    } else {
+        triangle(g, x + 192, y + 90, 1);
+    }
+}
+// Clip the moving highlight to the capsule, leaving the eye bitmap's background uniform.
+unsafe fn spotlight(
+    g: &Canvas,
+    w: i32,
+    b: i32,
+    radius: i32,
+    hx: i32,
+    hy: i32,
+    colors: theme::Palette,
+) {
+    let Some(m) = MOTION.get() else {
+        return;
+    };
+    if m.glow < 0.01 || DRAG.get().is_some() {
+        return;
+    }
+    let mut pt = m.cursor;
+    ScreenToClient(g.h, &mut pt);
+    let cx = pt.x * 96 / g.dpi;
+    let cy = pt.y * 96 / g.dpi;
+    let clip = CreateRoundRectRgn(
+        g.s(1),
+        g.s(1),
+        g.s(w - 1) + 1,
+        g.s(b - 1) + 1,
+        g.s(radius * 2 - 2),
+        g.s(radius * 2 - 2),
+    );
+    SelectClipRgn(g.dc, clip);
+    const N: i32 = 120;
+    let mut pixels = Vec::with_capacity((N * N) as usize);
+    for dy in -N / 2..N / 2 {
+        for dx in -N / 2..N / 2 {
+            let fade = (1. - (dx * dx + dy * dy) as f32 / 3600.).max(0.);
+            let ex = ((cx + dx - hx - 23).abs() - 18).max(0);
+            let ey = ((cy + dy - hy - 17).abs() - 15).max(0);
+            let amount = fade * fade * m.glow * 0.24 * (ex.max(ey) as f32 / 12.).min(1.);
+            let channel = |shift: u32| {
+                let from = ((colors.surface >> shift) & 255) as f32;
+                let to = ((colors.accent >> shift) & 255) as f32;
+                (from + (to - from) * amount).round() as u32
+            };
+            pixels.push(channel(0) << 16 | channel(8) << 8 | channel(16));
+        }
+    }
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = N;
+    info.bmiHeader.biHeight = -N;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    StretchDIBits(
+        g.dc,
+        g.s(cx - N / 2),
+        g.s(cy - N / 2),
+        g.s(N),
+        g.s(N),
+        0,
+        0,
+        N,
+        N,
+        pixels.as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+    SelectClipRgn(g.dc, 0);
+    DeleteObject(clip);
+}
+pub unsafe fn paint(h: HWND) {
+    let mut g = Canvas::new(h);
+    g.dpi = body_dpi(h);
+    let colors = theme::current();
+    let width = (g.w * 96 + g.dpi / 2) / g.dpi;
+    let height = (g.b * 96 + g.dpi / 2) / g.dpi;
+    let radius = if pages::current().is_none() {
+        17
+    } else {
+        17 + FRAME.get()
+    };
+    let centered = DRAG.get().is_some_and(|d| d.active) && placement::current().offset == 5000;
+    g.box_(
+        0,
+        0,
+        width + 2,
+        height + 2,
+        0,
+        if centered { 0x8cde58 } else { colors.surface },
+    );
+    if centered {
+        g.box_(1, 1, width - 2, height - 2, radius - 1, colors.surface);
+    }
+    if thin() {
+        stop_eyes(h);
+        return;
+    }
+    let (x, y) = header(width, height);
+    let dirty = g.ps.rcPaint;
+    if let Some(gaze) = EYES.get() {
+        if dirty.left >= g.s(x + 6)
+            && dirty.right <= g.s(x + 40)
+            && dirty.top >= g.s(y + 3)
+            && dirty.bottom <= g.s(y + 31)
+        {
+            draw_eyes(&g, x, y, gaze);
+            return;
+        }
+    }
+    spotlight(&g, width, height, radius, x, y, colors);
+    let mut t = zeroed();
+    GetLocalTime(&mut t);
+    let format = clock::current();
+    let time = format.time(t.wHour, t.wMinute, t.wSecond);
+    let weekday = ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize];
+    let date = format!("{}月{}日 周{}", t.wMonth, t.wDay, weekday);
+    let moon = lunar(t.wYear, t.wMonth, t.wDay);
+    let mode = if moon.is_none() && format.date != 0 {
+        2
+    } else {
+        format.date
+    };
+    let lunar_text = moon.as_deref().unwrap_or("");
+    let track = if settings::music() {
+        media::current()
+    } else {
+        None
+    };
+    if !show_eyes() {
+        stop_eyes(h);
+    }
+    if show_eyes() {
+        if EYES.get().is_none() {
+            EYES.set(Some(Gaze::new(Instant::now())));
+            SetTimer(h, 8, 16, None);
+        }
+        draw_eyes(&g, x, y, EYES.get().unwrap());
+    } else if let Some(song) = &track {
+        artwork(&g, x + 12, y + 6, 22, song);
+    } else {
+        DrawIconEx(
+            g.dc,
+            g.s(x + 13),
+            g.s(y + 7),
+            logo(g.s(20)),
+            g.s(20),
+            g.s(20),
+            0,
+            0,
+            DI_NORMAL,
+        );
+    }
+    let expanded = FRAME.get() >= 9 && width >= 280;
+    if expanded {
+        // Keep the date and time together regardless of the active page or dock.
+        let center = width / 2;
+        g.text(center - 105, 0, 96, BAR, 13, colors.muted, true, &date);
+        g.text(center - 7, 0, 115, BAR, 15, colors.text, true, &time);
+    } else if side() {
+        let l = x + 23 - SIDE / 2;
+        let (period, digits) = time.split_once(' ').unwrap_or(("", &time));
+        let mut rows = Vec::new();
+        if !period.is_empty() {
+            rows.push((period.to_owned(), 11));
+        }
+        for (i, part) in digits.split(':').enumerate() {
+            rows.push((part.to_owned(), if i == 2 { 12 } else { 16 }));
+        }
+        let divider = rows.len();
+        if mode >= 2 {
+            rows.push((format!("{}/{}", t.wMonth, t.wDay), 11));
+            if mode == 2 {
+                rows.push((format!("周{weekday}"), 11));
+            }
+        }
+        if mode == 1 || mode == 3 {
+            if let Some((month, day)) = lunar_text.split_once('月') {
+                rows.push((
+                    format!("{month}月"),
+                    if month.chars().count() > 1 { 10 } else { 11 },
+                ));
+                rows.push((day.to_owned(), 11));
+            }
+        }
+        let step = if rows.len() >= 7 { 14 } else { 16 };
+        let mut top = 35 + (104 - step * rows.len() as i32) / 2;
+        for (i, (label, size)) in rows.iter().enumerate() {
+            if i == divider {
+                g.box_(l + 10, top + 1, 16, 1, 0, colors.edge);
+                top += 4;
+            }
+            g.text(
+                l,
+                top,
+                SIDE,
+                step,
+                *size,
+                if *size == 16 {
+                    colors.text
+                } else {
+                    colors.muted
+                },
+                true,
+                label,
+            );
+            top += step;
+        }
+        if END.get().is_some() {
+            g.box_(l + 14, 140, 8, 3, 1, colors.accent);
+        }
+    } else {
+        let lyric = track
+            .as_ref()
+            .filter(|t| t.playing && FRAME.get() == 0 && lyrics::enabled(122))
+            .and_then(|t| lyrics::line(t, true));
+        if let Some(line) = lyric {
+            g.text(x + 42, y, 189, BAR, 13, colors.text, true, &line);
+        } else {
+            if mode == 0 {
+                g.text(x + 40, y, 190, BAR, 15, colors.text, true, &time);
+            } else {
+                match mode {
+                    1 => g.text(x + 40, y, 81, BAR, 12, colors.muted, true, lunar_text),
+                    2 => g.text(x + 40, y, 81, BAR, 11, colors.muted, true, &date),
+                    _ => {
+                        g.text(x + 40, y + 2, 81, 15, 11, colors.muted, true, &date);
+                        g.text(x + 40, y + 17, 81, 15, 11, colors.muted, true, lunar_text);
+                    }
+                }
+                g.text(x + 121, y, 114, BAR, 15, colors.text, true, &time);
+            }
+        }
+        if let Some(end) = END.get() {
+            let n = end.saturating_duration_since(Instant::now()).as_secs();
+            g.box_(x + 50, y + 31, (128 * n / 1500) as i32, 2, 1, colors.accent);
+        }
+    }
+    if !expanded {
+        return;
+    }
+    let Some(page) = pages::current() else {
+        return;
+    };
+    let left = (width - LARGE) / 2;
+    let top = BAR;
+    if let Some(song) = &track {
+        for i in 0..5 {
+            let bar = if song.playing {
+                [8, 14, 6, 11, 5][(i + t.wSecond as usize) % 5]
+            } else {
+                3
+            };
+            g.box_(
+                left + 347 + i as i32 * 4,
+                17 - bar / 2,
+                2,
+                bar,
+                1,
+                colors.text,
+            );
+        }
+    }
+    pages::nav(&g, left, top, page);
+    let info = |title: &str, detail: &str| {
+        g.text(
+            left + 35,
+            top + 9,
+            LARGE - 70,
+            46,
+            25,
+            colors.text,
+            true,
+            title,
+        );
+        g.text(
+            left + 35,
+            top + 58,
+            LARGE - 70,
+            29,
+            14,
+            colors.muted,
+            true,
+            detail,
+        );
+    };
+    match page {
+        pages::Page::Music => {
+            if let Some(song) = track {
+                player(&g, left, top, &song);
+            } else {
+                info("音乐", "在播放器中播放音乐后，这里会显示曲目信息");
+            }
+        }
+        pages::Page::Focus => {
+            let remaining = END.get().map_or(0, |end| {
+                end.saturating_duration_since(Instant::now()).as_secs()
+            });
+            info(&elapsed(remaining as i64), "专注剩余时间");
+        }
+        pages::Page::Memory => info(&settings::memory(), "系统内存使用率"),
+    }
+}
+fn control(x: i32, y: i32) -> Option<media::Command> {
+    if !(70..112).contains(&y) {
+        return None;
+    }
+    match x {
+        125..=167 => Some(media::Command::Previous),
+        175..=217 => Some(media::Command::Toggle),
+        225..=267 => Some(media::Command::Next),
+        _ => None,
+    }
+}
+pub unsafe fn wheel(h: HWND, delta: i16, horizontal: bool) {
+    if FRAME.get() == STEPS && delta != 0 && DRAG.get().is_none() {
+        pages::step(h, if (delta > 0) == horizontal { 1 } else { -1 });
     }
 }
 pub unsafe fn click(h: HWND, l: isize) {
-    let dp = |v: i16| v as i32 * 96 / GetDpiForWindow(h) as i32;
-    let x = dp(l as i16);
-    let y = dp((l >> 16) as i16);
-    if EXPANDED.get() {
-        let v = y - if settings::bottom() { 0 } else { 42 };
-        if (41..81).contains(&v) {
-            settings::action(23);
-            return;
-        }
-        if (89..129).contains(&v) {
-            collapse(h);
-            if x < 128 {
-                board::open()
-            } else {
-                panel::open()
-            }
-            return;
-        }
-        if (0..142).contains(&v) {
-            return;
-        }
+    if finish_drag(h, true) {
+        return;
     }
-    collapse(h);
-    settings::settings(h);
+    if FRAME.get() != STEPS {
+        return;
+    }
+    let dp = |v: i16| v as i32 * 96 / body_dpi(h);
+    let y = dp((l >> 16) as i16) - BAR;
+    let x = dp(l as i16);
+    if pages::nav_click(h, x, y)
+        || pages::current() != Some(pages::Page::Music)
+        || media::current().is_none()
+    {
+        return;
+    }
+    if let Some(cmd) = control(x, y) {
+        media::request(h, cmd);
+    }
 }
 pub unsafe fn test(h: HWND) {
+    settings::action(1024);
+    assert_eq!(pages::current(), None);
+    hover(h);
+    FRAME.set(STEPS);
+    resize(h);
+    let mut compact = zeroed();
+    GetClientRect(h, &mut compact);
+    assert_eq!(compact.bottom, BAR * body_dpi(h) / 96);
+    collapse(h);
+    settings::action(1024);
+    assert_eq!(pages::current(), Some(pages::Page::Music));
+    settings::action(4);
+    let initial = theme::body();
+    for (edge, size) in placement::EDGES.into_iter().zip([80, 140, 95, 125]) {
+        theme::apply(
+            theme::Body {
+                size,
+                notch: size > 100,
+                ..initial
+            },
+            false,
+        );
+        placement::dock(edge);
+        let original = placement::current();
+        let mut r = zeroed();
+        GetWindowRect(h, &mut r);
+        let point = (((r.bottom - r.top) / 2) as isize) << 16 | ((r.right - r.left) / 2) as isize;
+        SendMessageW(h, WM_LBUTTONDOWN, 1, point);
+        let drag = DRAG.get().unwrap();
+        let mut pt = drag.start;
+        if edge.side() {
+            pt.y += 64;
+        } else {
+            pt.x += 64;
+        }
+        move_to(h, drag, pt);
+        assert_eq!(placement::current().edge, edge);
+        assert!(placement::current().offset > 5000);
+        let mut after = zeroed();
+        GetWindowRect(h, &mut after);
+        if edge.side() {
+            assert_eq!(r.left, after.left);
+        } else {
+            assert_eq!(r.top, after.top);
+        }
+        let a = placement::area();
+        let swap = if edge.side() {
+            POINT {
+                x: (a.left + a.right) / 2,
+                y: a.top + 10,
+            }
+        } else {
+            POINT {
+                x: a.left + 10,
+                y: (a.top + a.bottom) / 2,
+            }
+        };
+        move_to(h, DRAG.get().unwrap(), swap);
+        assert_ne!(side(), edge.side());
+        SendMessageW(h, WM_KEYDOWN, 27, 0);
+        assert_eq!(placement::current(), original);
+        SendMessageW(h, WM_LBUTTONDOWN, 1, point);
+        move_to(h, DRAG.get().unwrap(), pt);
+        SendMessageW(h, WM_LBUTTONUP, 0, point);
+        assert!(placement::current().offset > 5000);
+        hover(h);
+        FRAME.set(STEPS);
+        resize(h);
+        UpdateWindow(h);
+        pages::reset();
+        assert_eq!(pages::current(), Some(pages::Page::Music));
+        let dp = |n: i32| (n * body_dpi(h) / 96) as isize;
+        let cx = 0;
+        let cy = BAR;
+        assert_eq!(header(LARGE, HEIGHT), (6, 0));
+        let arrow = |x| {
+            SendMessageW(h, WM_LBUTTONUP, 0, dp(cx + x) | (dp(cy + 49) << 16));
+        };
+        arrow(LARGE - 17);
+        assert_eq!(pages::current(), Some(pages::Page::Memory));
+        UpdateWindow(h);
+        arrow(17);
+        assert_eq!(pages::current(), Some(pages::Page::Music));
+        wheel(h, -120, false);
+        assert_eq!(pages::current(), Some(pages::Page::Memory));
+        pages::reset();
+        collapse(h);
+    }
+    theme::apply(initial, false);
+    placement::dock(Edge::Top);
+    settings::action(4);
     settings::action(512);
     assert!(!settings::eyes());
     UpdateWindow(h);
@@ -340,25 +1475,55 @@ pub unsafe fn test(h: HWND) {
     assert!(settings::eyes());
     hover(h);
     assert!(EXPANDED.get());
+    FRAME.set(STEPS);
+    resize(h);
+    UpdateWindow(h);
+    media::preview(true);
+    lyrics::sync(h);
+    for _ in 0..100 {
+        lyrics::tick(h);
+        if lyrics::line(&media::current().unwrap(), false).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        lyrics::line(&media::current().unwrap(), false).as_deref(),
+        Some("同步歌词测试")
+    );
+    animate_eyes(h);
+    InvalidateRect(h, null(), 0);
+    UpdateWindow(h);
+    media::preview(false);
+    lyrics::sync(h);
+    placement::dock(Edge::Bottom);
+    hover(h);
+    FRAME.set(STEPS);
+    resize(h);
     UpdateWindow(h);
     collapse(h);
+    placement::dock(Edge::Top);
     assert!(!EXPANDED.get());
 }
-#[test]
-fn clock_modes() {
-    assert_eq!(clock(0, 4, 9, false, true), "00:04:09");
-    assert_eq!(clock(0, 1, 2, true, false), "12:01 AM");
-    assert_eq!(clock(12, 59, 1, true, true), "12:59:01 PM");
-    assert_eq!(clock(19, 7, 5, true, false), "07:07 PM");
-}
 pub unsafe fn drag_zone(h: HWND, p: POINT) -> bool {
-    let dpi = GetDpiForWindow(h) as i32;
-    let offset = if settings::bottom() && EXPANDED.get() {
-        142
-    } else {
-        0
-    };
-    p.x < (if settings::eyes() { 38 } else { 60 }) * dpi / 96
-        && p.y >= offset * dpi / 96
-        && p.y < (offset + 42) * dpi / 96
+    let dpi = body_dpi(h);
+    let mut r = zeroed();
+    GetClientRect(h, &mut r);
+    if FRAME.get() >= 9 && pages::current().is_some() {
+        return p.y < BAR * dpi / 96;
+    }
+    match placement::current().edge {
+        Edge::Left => p.x < SIDE * dpi / 96,
+        Edge::Right => p.x >= r.right - SIDE * dpi / 96,
+        Edge::Top => p.y < BAR * dpi / 96,
+        Edge::Bottom => p.y >= r.bottom - BAR * dpi / 96,
+    }
+}
+#[test]
+fn calendar_and_controls() {
+    assert_eq!(lunar(2024, 2, 10).as_deref(), Some("正月初一"));
+    assert!(matches!(control(196, 90), Some(media::Command::Toggle)));
+    assert!(matches!(control(146, 90), Some(media::Command::Previous)));
+    assert!(matches!(control(246, 90), Some(media::Command::Next)));
+    assert!(control(196, 30).is_none());
 }

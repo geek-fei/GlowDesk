@@ -34,4 +34,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $files = (Get-ChildItem dist -File).FullName
-          gh release create $env:GITHUB_REF_NAME @files --verify-tag --title "GlowDesk $env:GITHUB_REF_NAME · 浮光桌面" --notes-file RELEASE.md
+          $tag = $env:GITHUB_REF_NAME
+          $title = "GlowDesk $tag · 浮光桌面"
+          gh release view $tag --json id | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE) { throw "Asset upload failed" }
+            gh release edit $tag --title $title --notes-file RELEASE.md --latest
+          } else {
+            gh release create $tag @files --verify-tag --title $title --notes-file RELEASE.md
+          }
+          if ($LASTEXITCODE) { throw "Publication failed" }

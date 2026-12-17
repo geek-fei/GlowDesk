@@ -65,6 +65,16 @@ impl Store {
         if fs::read(root.join(MARKER))? != b"GlowDesk storage v1" {
             return Err(err("收纳目录标识不正确"));
         }
+        // Upgrade verified v1 stores without changing Explorer preferences.
+        // A failed attribute update must never block recovery.
+        let path = path16(&root);
+        unsafe {
+            let attrs = GetFileAttributesW(path.as_ptr());
+            let flags = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+            if attrs != INVALID_FILE_ATTRIBUTES && attrs & flags != flags {
+                SetFileAttributesW(path.as_ptr(), attrs | flags);
+            }
+        }
         Ok(())
     }
     fn prepare(&self, slot: usize) -> io::Result<PathBuf> {
@@ -190,6 +200,11 @@ mod tests {
         let a = desktop.join("示例.txt");
         fs::write(&a, "original").unwrap();
         let stored = st.take(3, &a).unwrap();
+        let flags = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        assert_eq!(
+            fs::metadata(st.root()).unwrap().file_attributes() & flags,
+            flags
+        );
         assert!(!a.exists());
         fs::write(&a, "new").unwrap();
         assert!(st.restore(4, &stored).is_err());

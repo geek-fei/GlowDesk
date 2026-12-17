@@ -13,6 +13,9 @@ impl Drop for Handle {
     }
 }
 unsafe fn get(path: &str) -> Option<String> {
+    https_get("api.github.com", path)
+}
+pub unsafe fn https_get(host: &str, path: &str) -> Option<String> {
     let session = Handle(WinHttpOpen(
         wide("GlowDesk/0.1.0").as_ptr(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -24,12 +27,7 @@ unsafe fn get(path: &str) -> Option<String> {
         return None;
     }
     WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 8000);
-    let server = Handle(WinHttpConnect(
-        session.0,
-        wide("api.github.com").as_ptr(),
-        443,
-        0,
-    ));
+    let server = Handle(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0));
     if server.0.is_null() {
         return None;
     }

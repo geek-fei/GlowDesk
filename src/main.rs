@@ -1,5 +1,12 @@
 #![windows_subsystem = "windows"]
+mod clock;
 mod island;
+mod lyrics;
+mod media;
+mod placement;
+mod theme;
+const MEDIA_READY: u32 = WM_APP + 71;
+mod pages;
 mod panel;
 mod settings;
 mod storage;
@@ -111,22 +118,20 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
     }
     match msg {
         WM_PAINT => island::paint(h),
-        WM_MOUSEMOVE => island::hover(h),
+        WM_MOUSEMOVE => island::pointer(h),
+        WM_LBUTTONDOWN => island::press(h, l),
+        WM_CAPTURECHANGED | WM_CANCELMODE => island::cancel(h),
+        WM_KEYDOWN if w == 27 => island::cancel(h),
+        WM_TIMER if w == 10 => island::animate_motion(h),
         WM_TIMER if w == 7 => island::poll(h),
-        WM_TIMER if w == 8 => island::blink(h),
+        WM_TIMER if w == 8 => island::animate_eyes(h),
         WM_LBUTTONUP => island::click(h, l),
-        WM_RBUTTONUP => settings::settings(h),
-        WM_NCHITTEST => {
-            let mut p = POINT {
-                x: l as i16 as i32,
-                y: (l >> 16) as i16 as i32,
-            };
-            ScreenToClient(h, &mut p);
-            return if island::drag_zone(h, p) {
-                HTCAPTION as isize
-            } else {
-                HTCLIENT as isize
-            };
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => island::wheel(h, (w >> 16) as i16, msg == WM_MOUSEHWHEEL),
+        WM_RBUTTONUP | WM_NCRBUTTONUP => panel::open(),
+        WM_TIMER if w == 9 => lyrics::tick(h),
+        MEDIA_READY => {
+            lyrics::sync(h);
+            InvalidateRect(h, null(), 0);
         }
         WM_TIMER if w == 2 => {
             DestroyWindow(h);
@@ -134,11 +139,14 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
         WM_TIMER => {
             if END.get().is_some_and(|d| d <= Instant::now()) {
                 END.set(None);
+                island::pages_changed(h);
                 notice(h, "25 分钟专注结束，休息一下吧。");
             }
             island::tick(h);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => place(h),
+        WM_SETTINGCHANGE if w == SPI_SETWORKAREA as usize => place(h),
+
         WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(h, msg, w, l),
     }
@@ -178,7 +186,7 @@ fn main() {
         wc.hCursor = LoadCursorW(0, IDC_ARROW);
         RegisterClassW(&wc);
         let h = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class.as_ptr(),
             class.as_ptr(),
             WS_POPUP,
@@ -195,6 +203,7 @@ fn main() {
             notice(0, "无法创建 GlowDesk 窗口");
             return;
         }
+        theme::init(h);
         SetTimer(h, 1, 1000, None);
         settings::init(h);
         if settings::smoke() {

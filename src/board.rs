@@ -1,9 +1,15 @@
 use super::*;
 use crate::storage::Store;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE,
+};
 
 const HEADER: i32 = 44;
-const ROW: i32 = 84;
+const ROW: i32 = 74;
+const LIST_ROW: i32 = 32;
+const GRID_ICON: i32 = 30;
+const LIST_ICON: i32 = 18;
 const CLASS: &str = "GlowDesk.Tile";
 #[derive(Default)]
 struct Card {
@@ -17,6 +23,8 @@ struct Card {
     offset: Cell<i32>,
     fold: Cell<bool>,
     height: Cell<i32>,
+    drag: RefCell<Option<(PathBuf, i32, i32)>>,
+    dragging: Cell<bool>,
     hover: Cell<Option<usize>>,
 }
 struct Icon(HICON);
@@ -356,7 +364,7 @@ unsafe fn create(i: usize) {
     DragAcceptFiles(h, 1);
     SetWindowLongPtrW(h, GWLP_USERDATA, (i + 1) as isize);
     card(i).hwnd.set(h);
-    SetLayeredWindowAttributes(h, 0, 233, LWA_ALPHA);
+    SetLayeredWindowAttributes(h, 0, theme::board_palette().alpha, LWA_ALPHA);
     position(i, true);
 }
 pub unsafe fn show(raise: bool) {
@@ -385,7 +393,7 @@ pub unsafe fn show(raise: bool) {
 }
 fn layout(c: &Card, w: i32, b: i32, n: usize, requested: i32) -> (i32, i32, i32) {
     if c.list.get() {
-        let rows = ((b - HEADER - 6) / 36).max(1);
+        let rows = ((b - HEADER - 6) / LIST_ROW).max(1);
         return (1, rows, requested.clamp(0, (n as i32 - rows).max(0)));
     }
     grid(w, b, n, requested)
@@ -404,7 +412,7 @@ unsafe fn size(h: HWND) -> (i32, i32) {
 }
 unsafe fn hit(h: HWND, c: &Card, x: i32, y: i32) -> Option<usize> {
     let (w, b) = size(h);
-    let row = if c.list.get() { 36 } else { ROW };
+    let row = if c.list.get() { LIST_ROW } else { ROW };
     let n = c.files.borrow().len();
     let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
     if x < 8 || x >= w - 8 || y < HEADER + 4 || y >= HEADER + 4 + rows * row {
@@ -424,7 +432,17 @@ unsafe fn shell_icon(p: &std::path::Path) -> Icon {
     );
     Icon(info.hIcon)
 }
-unsafe fn paint(h: HWND, i: usize, c: &Card) {
+pub unsafe fn recolor() {
+    for i in 0..count() {
+        let h = card(i).hwnd.get();
+        if h != 0 {
+            SetLayeredWindowAttributes(h, 0, theme::board_palette().alpha, LWA_ALPHA);
+            InvalidateRect(h, null(), 0);
+        }
+    }
+}
+unsafe fn paint(h: HWND, c: &Card) {
+    let colors = theme::board_palette();
     let mut ps = zeroed();
     let target = BeginPaint(h, &mut ps);
     let mut r = zeroed();
@@ -448,24 +466,47 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
         );
         DeleteObject(brush);
     };
-    fill(0, 0, w + 2, b + 2, 0x352b26);
-    fill(0, 0, w + 2, HEADER, 0x403530);
-    let accent = [0xffc575, 0x73cdff, 0xc0e38f][i % 3];
+    let rounded = |x, y, right, bottom, radius, color| {
+        let brush = CreateSolidBrush(color);
+        let prev = SelectObject(dc, brush);
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(
+            dc,
+            s(x),
+            s(y),
+            s(right) + 1,
+            s(bottom) + 1,
+            s(radius * 2),
+            s(radius * 2),
+        );
+        SelectObject(dc, pen);
+        SelectObject(dc, prev);
+        DeleteObject(brush);
+    };
+    // The window region clips the outer corners. Fill to its edges.
+    fill(0, 0, w + 2, b + 2, colors.surface);
+    fill(
+        0,
+        0,
+        w + 2,
+        if c.fold.get() { b + 2 } else { HEADER },
+        colors.header,
+    );
+    // Keep the hit target wide while drawing a small outline lock.
     let locked = c.locked.get();
-    let col = if locked { 0x67d8ff } else { accent };
-    let lock_pen = CreatePen(PS_SOLID, s(2).max(1), col);
-    let op = SelectObject(dc, lock_pen);
+    let col = if locked { colors.accent } else { colors.muted };
+    let pen = CreatePen(PS_SOLID, s(1).max(1), col);
+    let old_pen = SelectObject(dc, pen);
+    let old_fill = SelectObject(dc, GetStockObject(NULL_BRUSH));
     let x = if locked { 17 } else { 21 };
-    MoveToEx(dc, s(x), s(21), null_mut());
-    LineTo(dc, s(x), s(16));
-    LineTo(dc, s(x + 2), s(13));
-    LineTo(dc, s(x + 6), s(13));
-    LineTo(dc, s(x + 8), s(16));
-    LineTo(dc, s(x + 8), s(if locked { 21 } else { 18 }));
-    SelectObject(dc, op);
-    DeleteObject(lock_pen);
-    fill(14, 20, 28, 31, col);
-    fill(20, 23, 22, 28, 0x403530);
+    RoundRect(dc, s(x), s(14), s(x + 8), s(25), s(8), s(8));
+    SelectObject(dc, old_fill);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+    fill(14, 19, 30, 25, colors.header);
+    rounded(15, 19, 27, 29, 3, col);
+    rounded(16, 20, 26, 28, 2, colors.header);
+    rounded(20, 22, 22, 26, 1, col);
     SetBkMode(dc, TRANSPARENT as i32);
     let font = |height, weight| {
         CreateFontW(
@@ -485,8 +526,8 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
             wide("Microsoft YaHei UI").as_ptr(),
         )
     };
-    let head = font(15, 600);
-    let body = font(13, 400);
+    let head = font(14, 500);
+    let body = font(12, 400);
     let prev = SelectObject(dc, head);
     let text = |x, y, x2, y2, color, t: &str, flags| {
         SetTextColor(dc, color);
@@ -507,26 +548,42 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
     let center = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
     let files = c.files.borrow().clone();
     let n = files.len();
+    let badge = if n > 99 { 42 } else { 32 };
+    let end = w - 86 - badge;
     text(
         40,
         0,
-        w - 82,
+        end - 5,
         HEADER,
-        0xfaf5f2,
-        &format!("{}   {}", c.name.borrow(), n),
+        colors.text,
+        &c.name.borrow(),
         DT_SINGLELINE | DT_VCENTER,
     );
-    text(w - 80, 0, w - 40, HEADER, 0xd3c9c2, "•••", center);
-    let pen = CreatePen(PS_SOLID, s(2).max(1), 0xf8eee6);
+    rounded(end, 11, end + badge, 33, 11, colors.hover);
+    SelectObject(dc, body);
+    text(
+        end,
+        0,
+        end + badge,
+        HEADER,
+        colors.text,
+        &n.to_string(),
+        center,
+    );
+    SelectObject(dc, head);
+    for dx in [-5, 0, 5] {
+        rounded(w - 61 + dx, 21, w - 59 + dx, 23, 1, colors.muted);
+    }
+    let pen = CreatePen(PS_SOLID, s(2).max(1), colors.muted);
     let before = SelectObject(dc, pen);
     let sign = if c.fold.get() { 1 } else { -1 };
-    MoveToEx(dc, s(w - 27), s(22 - 3 * sign), null_mut());
+    MoveToEx(dc, s(w - 25), s(22 - 3 * sign), null_mut());
     LineTo(dc, s(w - 20), s(22 + 3 * sign));
-    LineTo(dc, s(w - 13), s(22 - 3 * sign));
+    LineTo(dc, s(w - 15), s(22 - 3 * sign));
     SelectObject(dc, before);
     DeleteObject(pen);
     SelectObject(dc, body);
-    let row = if c.list.get() { 36 } else { ROW };
+    let row = if c.list.get() { LIST_ROW } else { ROW };
     if !c.fold.get() {
         let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
         c.offset.set(start);
@@ -536,7 +593,7 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
                 HEADER,
                 w,
                 b,
-                0xd4c9bf,
+                colors.muted,
                 "拖入个人桌面项目以移动收纳",
                 center,
             );
@@ -552,7 +609,7 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
             let y = HEADER + 4 + (k as i32 / cols) * row;
             let width = (w - 16) / cols;
             if c.hover.get() == Some(k + first) {
-                fill(x + 2, y, x + width - 2, y + row - 2, 0x584841);
+                rounded(x + 2, y, x + width - 2, y + row - 2, 10, colors.hover);
             }
             let cached = c.icons.borrow().get(p).map(|v| v.0);
             let icon = cached.unwrap_or_else(|| {
@@ -571,12 +628,16 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
                     s(if c.list.get() {
                         x + 8
                     } else {
-                        x + width / 2 - 18
+                        x + (width - GRID_ICON) / 2
                     }),
-                    s(y + if c.list.get() { 7 } else { 5 }),
+                    s(y + if c.list.get() {
+                        (LIST_ROW - LIST_ICON) / 2
+                    } else {
+                        4
+                    }),
                     icon,
-                    s(if c.list.get() { 22 } else { 36 }),
-                    s(if c.list.get() { 22 } else { 36 }),
+                    s(if c.list.get() { LIST_ICON } else { GRID_ICON }),
+                    s(if c.list.get() { LIST_ICON } else { GRID_ICON }),
                     0,
                     0,
                     DI_NORMAL,
@@ -590,21 +651,21 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
             };
             if c.list.get() {
                 text(
-                    x + 40,
+                    x + 34,
                     y,
                     x + width - 8,
-                    y + 36,
-                    0xfffaf8,
+                    y + LIST_ROW,
+                    colors.text,
                     label,
                     DT_SINGLELINE | DT_VCENTER,
                 );
             } else {
                 text(
                     x + 3,
-                    y + 44,
+                    y + GRID_ICON + 8,
                     x + width - 3,
-                    y + 80,
-                    0xfffaf8,
+                    y + ROW - 2,
+                    colors.text,
                     label,
                     DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL,
                 );
@@ -615,7 +676,7 @@ unsafe fn paint(h: HWND, i: usize, c: &Card) {
             let track = b - HEADER - 12;
             let thumb = (track * rows / total).max(12);
             let y = HEADER + 6 + (track - thumb) * start / (total - rows);
-            fill(w - 5, y, w - 2, y + thumb, accent);
+            fill(w - 5, y, w - 2, y + thumb, colors.accent);
         }
     }
     BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
@@ -791,25 +852,59 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
         }
         12 => {
             if let Some(p) = file {
-                let Ok(st) = Store::current() else {
-                    warn(h, "无法访问个人桌面");
-                    return;
-                };
-                if st.owns(c.slot.get(), &p) {
-                    if let Err(e) = st.restore(c.slot.get(), &p) {
-                        warn(h, &format!("未能移回桌面，已保留格子项目。\n{e}"));
-                        return;
-                    }
-                }
-                c.files.borrow_mut().retain(|f| f != &p);
-                c.icons.borrow_mut().remove(&p);
-                remember(i);
-                InvalidateRect(h, null(), 0);
+                remove_item(h, i, c, p);
             }
         }
         _ => {}
     }
 }
+unsafe fn remove_item(h: HWND, i: usize, c: &Card, p: PathBuf) {
+    let Ok(st) = Store::current() else {
+        warn(h, "无法访问个人桌面");
+        return;
+    };
+    if st.owns(c.slot.get(), &p) {
+        if let Err(e) = st.restore(c.slot.get(), &p) {
+            warn(h, &format!("未能移回桌面，已保留格子项目。\n{e}"));
+            return;
+        }
+    }
+    c.files.borrow_mut().retain(|f| f != &p);
+    c.icons.borrow_mut().remove(&p);
+    remember(i);
+    InvalidateRect(h, null(), 0);
+}
+
+unsafe fn over_desktop(h: HWND, l: isize) -> bool {
+    let mut pt = POINT {
+        x: l as i16 as i32,
+        y: (l >> 16) as i16 as i32,
+    };
+    if ClientToScreen(h, &mut pt) == 0 {
+        return false;
+    }
+    let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+    let mut name = [0u16; 64];
+    let n = GetClassNameW(root, name.as_mut_ptr(), 64);
+    matches!(
+        String::from_utf16_lossy(&name[..n as usize]).as_str(),
+        "Progman" | "WorkerW"
+    )
+}
+
+unsafe fn end_drag(h: HWND, c: &Card) -> Option<PathBuf> {
+    let (path, _, _) = c.drag.take()?;
+    let active = c.dragging.replace(false);
+    let captured = GetCapture() == h;
+    if captured {
+        ReleaseCapture();
+    }
+    SetCursor(LoadCursorW(0, IDC_ARROW));
+    c.hover.set(None);
+    InvalidateRect(h, null(), 0);
+    (active && captured).then_some(path)
+}
+
 unsafe fn launch(h: HWND, p: &std::path::Path) {
     if ShellExecuteW(h, null(), path16(p).as_ptr(), null(), null(), SW_SHOWNORMAL) <= 32 {
         notice(h, "无法打开此项目，请刷新格子。");
@@ -826,13 +921,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     let x = scale(l as i16 as i32);
     let y = scale((l >> 16) as i16 as i32);
     match msg {
-        WM_PAINT => paint(h, i, &c),
+        WM_PAINT => paint(h, &c),
         WM_DROPFILES => dropped(i, w as HDROP),
         WM_SYSCOMMAND if c.locked.get() && matches!(w as u32 & 0xfff0, SC_MOVE | SC_SIZE) => {
             return 0
         }
-        WM_MOVING => {
-            align(i, &mut *(l as *mut RECT));
+        WM_MOVING | WM_SIZING if !c.locked.get() => {
+            let edge = if msg == WM_MOVING { 0 } else { w as u32 };
+            align(i, &mut *(l as *mut RECT), edge);
             return 1;
         }
         WM_ERASEBKGND => return 1,
@@ -875,7 +971,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             if !c.fold.get() {
                 c.height.set(r.bottom);
             }
-            let d = unit(h, 22);
+            let d = unit(h, 30);
             SetWindowRgn(
                 h,
                 CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, d, d),
@@ -889,6 +985,53 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         }
         WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => fold(i, &c),
         WM_NCRBUTTONUP => menu(h, i, &c, None),
+        WM_LBUTTONDOWN => {
+            let file = hit(h, &c, x, y).and_then(|j| c.files.borrow().get(j).cloned());
+            if let Some(p) = file {
+                if Store::current().is_ok_and(|st| st.owns(c.slot.get(), &p)) {
+                    // The tile normally uses WS_EX_NOACTIVATE. Full mouse capture
+                    // outside its bounds requires a foreground window.
+                    SetForegroundWindow(h);
+                    SetCapture(h);
+                    if GetCapture() == h {
+                        c.drag.replace(Some((p, x, y)));
+                    }
+                }
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+            clear_guides();
+            end_drag(h, &c);
+        }
+        WM_KEYDOWN if w == VK_ESCAPE as usize => {
+            end_drag(h, &c);
+        }
+        WM_MOUSEMOVE if c.drag.borrow().is_some() => {
+            let moved = c
+                .drag
+                .borrow()
+                .as_ref()
+                .is_some_and(|(_, sx, sy)| (x - sx).abs() >= 4 || (y - sy).abs() >= 4);
+            if moved || c.dragging.get() {
+                c.dragging.set(true);
+                SetCursor(LoadCursorW(
+                    0,
+                    if over_desktop(h, l) {
+                        IDC_SIZEALL
+                    } else {
+                        IDC_NO
+                    },
+                ));
+            }
+        }
+        WM_LBUTTONUP if c.drag.borrow().is_some() => {
+            let desktop = over_desktop(h, l);
+            if let Some(p) = end_drag(h, &c) {
+                if desktop {
+                    remove_item(h, i, &c, p);
+                }
+            }
+        }
         WM_MOUSEMOVE => {
             let new = hit(h, &c, x, y);
             if c.hover.replace(new) != new {
@@ -982,6 +1125,34 @@ pub unsafe fn test_panel() -> bool {
     let h = card(0).hwnd.get();
     let mut rect = zeroed();
     GetWindowRect(h, &mut rect);
+    let mut proposed = rect;
+    proposed.top = rect.bottom + unit(h, 12);
+    proposed.bottom = proposed.top + unit(h, 180);
+    proposed.right = rect.left + unit(h, 400);
+    proposed.left += unit(h, 4);
+    let fixed = proposed.right;
+    let h1 = card(1).hwnd.get();
+    SendMessageW(
+        h1,
+        WM_SIZING,
+        WMSZ_LEFT as usize,
+        (&mut proposed as *mut RECT) as isize,
+    );
+    assert_eq!(proposed.left, rect.left);
+    assert_eq!(proposed.right, fixed);
+    assert_ne!(IsWindowVisible(LINES.get()[0]), 0);
+    proposed.left = rect.left - unit(h, 30);
+    proposed.right = rect.right - unit(h, 3);
+    SendMessageW(
+        h1,
+        WM_SIZING,
+        WMSZ_RIGHT as usize,
+        (&mut proposed as *mut RECT) as isize,
+    );
+    assert_eq!(proposed.right, rect.right);
+    assert_eq!(proposed.left, rect.left - unit(h, 30));
+    SendMessageW(h1, WM_EXITSIZEMOVE, 0, 0);
+    assert_eq!(IsWindowVisible(LINES.get()[0]), 0);
     let xy = (((rect.top + unit(h, 20)) as u16 as isize) << 16)
         | ((rect.left + unit(h, 90)) as u16 as isize);
     assert_eq!(SendMessageW(h, WM_NCHITTEST, 0, xy), HTCAPTION as isize);
@@ -1009,6 +1180,21 @@ pub unsafe fn test_panel() -> bool {
     std::fs::write(&path, "second").unwrap();
     dissolve(0);
     assert_eq!(title(0), "测试格子");
+    let c = card(0);
+    let h = c.hwnd.get();
+    let point = ((unit(h, 64) as isize) << 16) | unit(h, 30) as isize;
+    SendMessageW(h, WM_LBUTTONDOWN, 1, point);
+    assert!(c.drag.borrow().is_some());
+    SendMessageW(h, WM_MOUSEMOVE, 1, point + unit(h, 12) as isize);
+    assert!(c.dragging.get());
+    SendMessageW(h, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+    assert!(c.drag.borrow().is_none());
+    assert_eq!(c.files.borrow().len(), 1);
+    SendMessageW(h, WM_LBUTTONDOWN, 1, point);
+    SendMessageW(h, WM_MOUSEMOVE, 1, point + unit(h, 12) as isize);
+    let p = end_drag(h, &c).unwrap();
+    remove_item(h, 0, &c, p);
+    assert!(c.files.borrow().is_empty());
     dissolve(0);
     assert_eq!(title(0), "我的桌面");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
@@ -1105,13 +1291,67 @@ fn snap(lo: i32, hi: i32, a: i32, b: i32, gap: i32) -> (i32, i32) {
     .min_by_key(|t| t.0.abs())
     .unwrap()
 }
-unsafe fn align(index: usize, r: &mut RECT) {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Adjust {
+    Move,
+    Start,
+    End,
+    Fixed,
+}
+fn sides(edge: u32) -> [Adjust; 2] {
+    use Adjust::*;
+    match edge {
+        0 => [Move, Move],
+        WMSZ_LEFT => [Start, Fixed],
+        WMSZ_RIGHT => [End, Fixed],
+        WMSZ_TOP => [Fixed, Start],
+        WMSZ_BOTTOM => [Fixed, End],
+        WMSZ_TOPLEFT => [Start, Start],
+        WMSZ_TOPRIGHT => [End, Start],
+        WMSZ_BOTTOMLEFT => [Start, End],
+        WMSZ_BOTTOMRIGHT => [End, End],
+        _ => [Fixed, Fixed],
+    }
+}
+fn candidate(
+    mode: Adjust,
+    (lo, hi): (i32, i32),
+    (a, b): (i32, i32),
+    gap: i32,
+    min: i32,
+) -> Option<(i32, i32)> {
+    match mode {
+        Adjust::Move => Some(snap(lo, hi, a, b, gap)),
+        Adjust::Start => [a, b + gap]
+            .into_iter()
+            .filter(|pos| hi - pos >= min)
+            .map(|pos| (pos - lo, pos))
+            .min_by_key(|v| v.0.abs()),
+        Adjust::End => [b, a - gap]
+            .into_iter()
+            .filter(|pos| pos - lo >= min)
+            .map(|pos| (pos - hi, pos))
+            .min_by_key(|v| v.0.abs()),
+        Adjust::Fixed => None,
+    }
+}
+fn shift(mode: Adjust, lo: &mut i32, hi: &mut i32, delta: i32) {
+    if matches!(mode, Adjust::Start | Adjust::Move) {
+        *lo += delta;
+    }
+    if matches!(mode, Adjust::End | Adjust::Move) {
+        *hi += delta;
+    }
+}
+unsafe fn align(index: usize, r: &mut RECT, edge: u32) {
     if !settings::guides() {
         clear_guides();
         return;
     }
     let h = card(index).hwnd.get();
     let gap = unit(h, 12);
+    let threshold = unit(h, 8);
+    let modes = sides(edge);
     let mut best = [None::<(i32, i32, i32, i32)>; 2];
     for i in 0..count() {
         let other = card(i).hwnd.get();
@@ -1119,15 +1359,21 @@ unsafe fn align(index: usize, r: &mut RECT) {
             continue;
         }
         let mut a = zeroed();
-        GetWindowRect(other, &mut a);
-        for (k, ((delta, pos), start, end)) in [
+        if GetWindowRect(other, &mut a) == 0 {
+            continue;
+        }
+        for (k, (range, target, min, start, end)) in [
             (
-                snap(r.left, r.right, a.left, a.right, gap),
+                (r.left, r.right),
+                (a.left, a.right),
+                254,
                 r.top.min(a.top),
                 r.bottom.max(a.bottom),
             ),
             (
-                snap(r.top, r.bottom, a.top, a.bottom, gap),
+                (r.top, r.bottom),
+                (a.top, a.bottom),
+                134,
                 r.left.min(a.left),
                 r.right.max(a.right),
             ),
@@ -1135,19 +1381,30 @@ unsafe fn align(index: usize, r: &mut RECT) {
         .into_iter()
         .enumerate()
         {
-            if delta.abs() <= unit(h, 8) && best[k].is_none_or(|s| delta.abs() < s.0.abs()) {
-                best[k] = Some((delta, pos, start, end));
+            let Some((delta, pos)) = candidate(modes[k], range, target, gap, unit(h, min)) else {
+                continue;
+            };
+            if delta.abs() > threshold {
+                continue;
             }
+            if let Some((prev, p, from, to)) = best[k] {
+                if p == pos {
+                    best[k] = Some((delta, pos, from.min(start), to.max(end)));
+                    continue;
+                }
+                if prev.abs() <= delta.abs() {
+                    continue;
+                }
+            }
+            best[k] = Some((delta, pos, start, end));
         }
     }
     for (k, line) in best.into_iter().enumerate() {
         if let Some((delta, pos, start, end)) = line {
             if k == 0 {
-                r.left += delta;
-                r.right += delta
+                shift(modes[k], &mut r.left, &mut r.right, delta);
             } else {
-                r.top += delta;
-                r.bottom += delta
+                shift(modes[k], &mut r.top, &mut r.bottom, delta);
             }
             guide(k, pos, start, end);
         } else if LINES.get()[k] != 0 {
@@ -1159,6 +1416,23 @@ unsafe fn align(index: usize, r: &mut RECT) {
 fn align_edges() {
     assert_eq!(snap(9, 59, 10, 120, 12), (1, 10));
     assert_eq!(snap(134, 200, 10, 120, 12), (-2, 132));
+    for (edge, bounds) in [(WMSZ_LEFT, (103, 420)), (WMSZ_RIGHT, (100, 416))] {
+        let modes = sides(edge);
+        assert_eq!(modes[1], Adjust::Fixed);
+        let (delta, _) = candidate(modes[0], bounds, (100, 420), 12, 254).unwrap();
+        let (mut l, mut r) = bounds;
+        shift(modes[0], &mut l, &mut r, delta);
+        assert_eq!((l, r), (100, 420));
+    }
+    assert_eq!(sides(WMSZ_BOTTOMRIGHT), [Adjust::End, Adjust::End]);
+    assert_eq!(
+        candidate(Adjust::Start, (100, 355), (105, 400), 12, 254),
+        None
+    );
+    assert_eq!(
+        candidate(Adjust::End, (20, 410), (425, 730), 12, 254),
+        Some((3, 413))
+    );
 }
 
 unsafe fn toggle_lock(i: usize) {

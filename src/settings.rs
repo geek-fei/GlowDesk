@@ -2,6 +2,7 @@ use super::*;
 const TRAY: u32 = WM_APP + 42;
 const ISLAND: u16 = 1;
 const BOTTOM: u16 = 2;
+const ISLAND_DEFAULTS_SET: u16 = 4096;
 const MEMORY: u16 = 4;
 const PANEL: u16 = 8;
 const GRID_PREFERENCE_SET: u16 = 16;
@@ -29,7 +30,7 @@ fn flag(bit: u16) -> bool {
     CONFIG.get() & bit != 0
 }
 pub fn bottom() -> bool {
-    flag(BOTTOM)
+    placement::current().edge == placement::Edge::Bottom
 }
 pub fn stats() -> bool {
     flag(MEMORY)
@@ -76,6 +77,7 @@ unsafe fn attach(h: HWND) {
 }
 pub unsafe fn init(h: HWND) {
     ROOT.set(h);
+    lyrics::init();
     RESTART.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
     if !smoke() {
         CONFIG.set(
@@ -83,15 +85,23 @@ pub unsafe fn init(h: HWND) {
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .and_then(|s| s.trim().parse::<u16>().ok())
                 .map(|v| {
+                    let v = if v & ISLAND_DEFAULTS_SET == 0 {
+                        v | 128 | BOTTOM | ISLAND_DEFAULTS_SET
+                    } else {
+                        v
+                    };
                     if v & GRID_PREFERENCE_SET == 0 {
                         v | PANEL
                     } else {
                         v
                     }
                 })
-                .unwrap_or(ISLAND | PANEL),
+                .unwrap_or(ISLAND | PANEL | 128 | BOTTOM | ISLAND_DEFAULTS_SET),
         );
     }
+    clock::load();
+    pages::load();
+    placement::load(flag(BOTTOM));
     place(h);
     SetTimer(h, 5, 1000, None);
     attach(h);
@@ -158,29 +168,6 @@ pub unsafe fn settings(h: HWND) {
         MF_GRAYED,
     );
     item(menu, 27, "设置…", 0);
-    item(menu, 28, "添加新格子", 0);
-    item(menu, 29, "检测更新", 0);
-    item(menu, 0, "", MF_SEPARATOR);
-    item(menu, 20, "显示桌面格子", 0);
-    item(menu, 25, "隐藏桌面格子", 0);
-    item(menu, 26, "重置格子布局", 0);
-    item(menu, 31, "全部还原到桌面…", 0);
-    item(
-        menu,
-        ISLAND as usize,
-        "显示灵动岛",
-        if flag(ISLAND) { MF_CHECKED } else { 0 },
-    );
-    item(
-        menu,
-        23,
-        if END.get().is_some() {
-            "停止专注"
-        } else {
-            "专注 25 分钟"
-        },
-        0,
-    );
     item(menu, 0, "", MF_SEPARATOR);
     item(menu, 24, "退出 GlowDesk", 0);
     let mut p = zeroed();
@@ -202,6 +189,17 @@ pub unsafe fn settings(h: HWND) {
 pub unsafe fn action(c: u16) {
     let h = ROOT.get();
     match c {
+        120..=123 => lyrics::toggle(h, c),
+        100..=104 => {
+            // The three high bits store the expression. Selecting one enables eyes.
+            let next = (CONFIG.get() & !(0xe000 | 512)) | ((c - 100) << 13) | GRID_PREFERENCE_SET;
+            if !save(next) {
+                notice(h, "无法保存表情设置。");
+                return;
+            }
+            CONFIG.set(next);
+            InvalidateRect(h, null(), 0);
+        }
         27 => panel::open(),
         28 => board::add(),
         29 => update::check(),
@@ -214,19 +212,20 @@ pub unsafe fn action(c: u16) {
                 notice(h, "无法修改自启，请检查文件路径与权限。")
             }
         }
-        22 => place(h),
+        22 => placement::dock(placement::current().edge),
         23 => {
             END.set(if END.get().is_some() {
                 None
             } else {
                 Some(Instant::now() + Duration::from_secs(1500))
             });
+            island::pages_changed(h);
             InvalidateRect(h, null(), 0);
         }
         24 => {
             DestroyWindow(h);
         }
-        bit @ (ISLAND | BOTTOM | MEMORY | PANEL | 32 | 64 | 128 | 256 | 512) => {
+        bit @ (ISLAND | MEMORY | PANEL | 32 | 256 | 512 | 1024) => {
             if bit == ISLAND && !READY.get() {
                 notice(h, "托盘暂不可用，已保留灵动岛入口。");
                 return;
@@ -237,6 +236,10 @@ pub unsafe fn action(c: u16) {
                 return;
             }
             CONFIG.set(next);
+            if bit == 1024 || bit == MEMORY {
+                pages::reset();
+                island::pages_changed(h);
+            }
             if bit == ISLAND {
                 ShowWindow(
                     h,
@@ -247,12 +250,13 @@ pub unsafe fn action(c: u16) {
                     },
                 );
             }
+            if bit == ISLAND || bit == 1024 {
+                lyrics::sync(h);
+            }
             if bit == ISLAND || bit == 256 {
                 island::collapse(h);
             }
-            if bit == BOTTOM {
-                place(h)
-            }
+
             InvalidateRect(h, null(), 0);
         }
         _ => {}
@@ -263,22 +267,23 @@ thread_local! {pub static ROOT:Cell<HWND>=const{Cell::new(0)};}
 pub fn guides() -> bool {
     !flag(32)
 }
-pub fn seconds() -> bool {
-    !flag(64)
-}
-pub fn twelve() -> bool {
-    flag(128)
-}
 pub fn hover() -> bool {
     !flag(256)
+}
+pub fn music() -> bool {
+    !flag(1024)
+}
+pub fn expression() -> u16 {
+    (CONFIG.get() >> 13).min(4)
 }
 pub fn eyes() -> bool {
     !flag(512)
 }
 pub unsafe fn checked(id: u16) -> bool {
     match id {
+        120..=123 => lyrics::enabled(id),
         21 => enabled(),
-        32 | 64 | 256 | 512 => !flag(id),
+        32 | 256 | 512 | 1024 => !flag(id),
         _ => flag(id),
     }
 }
