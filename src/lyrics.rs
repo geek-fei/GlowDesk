@@ -8,6 +8,7 @@ struct Song {
     title: String,
     artist: String,
     duration: i64,
+    qq: bool,
     online: bool,
 }
 #[derive(Default)]
@@ -15,26 +16,55 @@ struct Display {
     key: Option<Song>,
     lines: Lines,
     index: usize,
+    delay: u32,
     pending: Option<mpsc::Receiver<Lines>>,
     retry: Option<Instant>,
 }
 thread_local! {
     static STATE:RefCell<Display>=RefCell::new(Display::default());
-    static OPTIONS:Cell<u8>=const{Cell::new(7)};
+    static OPTIONS:Cell<u8>=const{Cell::new(3)};
+ static ADVANCE:Cell<i32>=const{Cell::new(350)};
 }
 fn root() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("GlowDesk"))
 }
 pub fn init() {
     if !settings::smoke() {
+        if let Some(ms) = root()
+            .and_then(|p| std::fs::read_to_string(p.join("lyric-offset.txt")).ok())
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            ADVANCE.set(ms.clamp(-5000, 5000));
+        }
         if let Some(v) = root()
             .and_then(|p| std::fs::read_to_string(p.join("music.txt")).ok())
             .and_then(|s| s.trim().parse::<u8>().ok())
             .filter(|v| *v < 16)
         {
-            OPTIONS.set(v);
+            // In older versions the expanded switch disabled both displays.
+            OPTIONS.set(if v & 2 == 0 { v & !4 } else { v });
         }
     }
+}
+pub fn advance() -> i32 {
+    ADVANCE.get()
+}
+pub unsafe fn adjust(h: HWND, step: i32) {
+    let ms = (advance() + step * 100).clamp(-5000, 5000);
+    if !settings::smoke()
+        && !root().is_some_and(|p| {
+            std::fs::create_dir_all(&p).is_ok()
+                && std::fs::write(p.join("lyric-offset.txt"), ms.to_string()).is_ok()
+        })
+    {
+        notice(h, "无法保存歌词时间偏移。");
+        return;
+    }
+    ADVANCE.set(ms);
+    InvalidateRect(h, null(), 0);
+}
+fn position(t: &media::Track) -> i64 {
+    t.clock_ms().saturating_add(advance() as i64)
 }
 pub fn enabled(id: u16) -> bool {
     OPTIONS.get() & (1 << (id - 120)) != 0
@@ -147,6 +177,100 @@ fn encode(s: &str) -> String {
     }
     out
 }
+fn candidate(song: &Song, rows: &[Value], qq: bool) -> Option<String> {
+    let title = normalize(&song.title);
+    let artist = normalize(&song.artist);
+    let mut best = None;
+    for row in rows {
+        let (name, artists, duration, id) = if qq {
+            (
+                &row["songname"],
+                &row["singer"],
+                row["interval"].as_f64(),
+                row["songmid"].as_str().map(str::to_owned),
+            )
+        } else {
+            (
+                &row["name"],
+                row.get("artists").unwrap_or(&row["ar"]),
+                row.get("duration")
+                    .unwrap_or(&row["dt"])
+                    .as_f64()
+                    .map(|d| d / 1000.),
+                row["id"].as_u64().map(|n| n.to_string()),
+            )
+        };
+        let Some(id) = id.filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+        else {
+            continue;
+        };
+        if title.is_empty() || artist.is_empty() || normalize(name.as_str().unwrap_or("")) != title
+        {
+            continue;
+        }
+        let credits: Vec<_> = artists
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["name"].as_str().map(normalize))
+            .collect();
+        if !credits.contains(&artist) && credits.concat() != artist {
+            continue;
+        }
+        let delta = if song.duration > 0 {
+            (duration.unwrap_or_default() - song.duration as f64).abs()
+        } else {
+            0.
+        };
+        if delta <= 6. && best.as_ref().is_none_or(|(d, _)| delta < *d) {
+            best = Some((delta, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+fn provider(song: &Song, qq: bool) -> Option<Lines> {
+    let query = encode(&format!("{} {}", song.title, song.artist));
+    let (host, path) = if qq {
+        (
+            "c.y.qq.com",
+            format!("/soso/fcgi-bin/client_search_cp?w={query}&format=json&p=1&n=12"),
+        )
+    } else {
+        (
+            "music.163.com",
+            format!("/api/search/get/web?s={query}&type=1&limit=30"),
+        )
+    };
+    let json = |path: &str| -> Option<Value> {
+        let raw = unsafe { update::https_get(host, path) }?;
+        serde_json::from_str(&raw).ok()
+    };
+    let data = json(&path)?;
+    let rows = data
+        .pointer(if qq {
+            "/data/song/list"
+        } else {
+            "/result/songs"
+        })?
+        .as_array()?;
+    let id = candidate(song, rows, qq)?;
+    let path = if qq {
+        format!("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={id}&format=json&nobase64=1")
+    } else {
+        format!("/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1")
+    };
+    let lyrics = json(&path)?;
+    let text = lyrics
+        .pointer(if qq { "/lyric" } else { "/lrc/lyric" })?
+        .as_str()?;
+    let rows = parse(
+        &text
+            .replace("&#39;", "'")
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&"),
+    );
+    (!rows.is_empty()).then_some(rows)
+}
 fn online(song: &Song) -> Option<Lines> {
     if !song.online
         || song.artist.trim().is_empty()
@@ -154,6 +278,9 @@ fn online(song: &Song) -> Option<Lines> {
         || song.artist.len() > 300
     {
         return None;
+    }
+    if let Some(lines) = provider(song, song.qq).or_else(|| provider(song, !song.qq)) {
+        return Some(lines);
     }
     let path = format!(
         "/api/search?track_name={}&artist_name={}",
@@ -215,12 +342,16 @@ fn lookup(song: &Song) -> Lines {
 }
 pub unsafe fn sync(h: HWND) {
     let track = media::current().filter(|t| {
-        settings::music() && enabled(121) && !t.title.trim().is_empty() && IsWindowVisible(h) != 0
+        settings::music()
+            && (enabled(121) || enabled(122))
+            && !t.title.trim().is_empty()
+            && IsWindowVisible(h) != 0
     });
     let key = track.map(|t| Song {
         title: t.title,
         artist: t.artist,
         duration: t.duration,
+        qq: t.qq,
         online: enabled(123),
     });
     STATE.with(|cell| {
@@ -274,8 +405,16 @@ pub unsafe fn tick(h: HWND) {
             }
         }
         if let Some(track) = media::current() {
-            let next = index(&s.lines, track.clock_ms());
-            let scrolling = track.playing && next > 0 && s.lines[next - 1].1.chars().count() > 13;
+            let now = position(&track);
+            let next = index(&s.lines, now);
+            let sliding = track.playing && next > 0 && now - s.lines[next - 1].0 < 300;
+            let scrolling =
+                sliding || (track.playing && next > 0 && s.lines[next - 1].1.chars().count() > 10);
+            let delay = if sliding { 16 } else { 100 };
+            if delay != s.delay {
+                s.delay = delay;
+                SetTimer(h, 9, delay, None);
+            }
             if next != s.index || scrolling {
                 s.index = next;
                 InvalidateRect(h, null(), 0);
@@ -283,13 +422,41 @@ pub unsafe fn tick(h: HWND) {
         }
     });
 }
+pub unsafe fn request_online(h: HWND) {
+    if settings::smoke() {
+        return;
+    }
+    let question = if enabled(123) {
+        "关闭联网匹配歌词？关闭后只读取本地歌词和岛仔缓存。"
+    } else if STATE.with(|s| {
+        let d = s.borrow();
+        d.key.is_some() && d.lines.is_empty() && d.pending.is_none()
+    }) {
+        "允许在本地没有歌词时，向网易云音乐、QQ 音乐或 LRCLIB 发送歌名和歌手以匹配歌词吗？可能包括浏览器媒体标题。"
+    } else {
+        return;
+    };
+    if MessageBoxW(
+        h,
+        wide(question).as_ptr(),
+        wide("联网匹配歌词").as_ptr(),
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+    ) == IDYES
+    {
+        toggle(h, 123);
+    }
+}
 pub fn status() -> &'static str {
     STATE.with(|cell| {
         let s = cell.borrow();
         if s.pending.is_some() {
             "正在匹配歌词…"
         } else if s.lines.is_empty() {
-            "暂无同步歌词"
+            if enabled(123) {
+                "暂无同步歌词"
+            } else {
+                "点击联网匹配歌词"
+            }
         } else {
             "♪  间奏"
         }
@@ -315,18 +482,35 @@ fn phrase(text: &str, elapsed: i64, duration: i64, limit: usize) -> &str {
         .min((starts.len() - 1) as u128) as usize;
     text[starts[page]..starts.get(page + 1).copied().unwrap_or(text.len())].trim()
 }
+pub fn neighbours(t: &media::Track) -> (String, String, i32) {
+    STATE.with(|cell| {
+        let s = cell.borrow();
+        let now = position(t);
+        let n = index(&s.lines, now);
+        let at = |i: usize| s.lines.get(i).map(|l| l.1.clone()).unwrap_or_default();
+        let slide = if n == 0 {
+            0
+        } else {
+            ((240 - (now - s.lines[n - 1].0)).clamp(0, 240) * 18 / 240) as i32
+        };
+        (at(n.wrapping_sub(2)), at(n), slide)
+    })
+}
 pub fn line(t: &media::Track, compact: bool) -> Option<String> {
+    if !enabled(if compact { 122 } else { 121 }) {
+        return None;
+    }
     STATE.with(|cell| {
         let s = cell.borrow();
         let key = s.key.as_ref()?;
         if key.title != t.title || key.artist != t.artist || key.duration != t.duration {
             return None;
         }
-        let now = t.clock_ms();
+        let now = position(t);
         let i = index(&s.lines, now).checked_sub(1)?;
         let (start, text) = &s.lines[i];
         let duration = s.lines.get(i + 1).map_or(5500, |n| n.0 - start);
-        let part = phrase(text, now - start, duration, if compact { 135 } else { 240 });
+        let part = phrase(text, now - start, duration, if compact { 155 } else { 124 });
         (!part.is_empty()).then(|| part.to_owned())
     })
 }
@@ -345,6 +529,7 @@ fn lyric_seek_pause_and_change() {
                 title: "A".into(),
                 artist: String::new(),
                 duration: 0,
+                qq: false,
                 online: false,
             }),
             lines: parse("[00:01]first\n[00:05]second\n[00:06]third"),
@@ -352,6 +537,17 @@ fn lyric_seek_pause_and_change() {
         }
     });
     assert_eq!(line(&t, false).as_deref(), Some("second"));
+    assert!(line(&t, true).is_none());
+    t.millis = 4650;
+    assert_eq!(line(&t, false).as_deref(), Some("second"));
+    ADVANCE.set(-350);
+    assert_eq!(line(&t, false).as_deref(), Some("first"));
+    OPTIONS.set(5);
+    assert!(line(&t, false).is_none());
+    assert_eq!(line(&t, true).as_deref(), Some("first"));
+    OPTIONS.set(3);
+    ADVANCE.set(350);
+    t.millis = 5000;
     t.playing = true;
     assert_eq!(line(&t, false).as_deref(), Some("third"));
     t.playing = false;
@@ -382,6 +578,7 @@ pub fn check_local(t: &media::Track) {
         title: t.title.clone(),
         artist: t.artist.clone(),
         duration: t.duration,
+        qq: false,
         online: false,
     });
     eprintln!(
@@ -402,7 +599,29 @@ fn public_example() {
         title: "Yellow".into(),
         artist: "Coldplay".into(),
         duration: 267,
+        qq: false,
         online: true,
     };
     assert!(online(&s).is_some_and(|lines| lines.len() > 5));
+}
+
+#[test]
+fn match_providers() {
+    let s = Song {
+        title: "测试".into(),
+        artist: "歌手".into(),
+        duration: 200,
+        qq: false,
+        online: true,
+    };
+    let rows = serde_json::json!([{"name":"测试","artists":[{"name":"歌手"}],"duration":220000,"id":3},{"name":"测试","ar":[{"name":"歌手"}],"dt":201000,"id":7}]);
+    assert_eq!(
+        candidate(&s, rows.as_array().unwrap(), false).as_deref(),
+        Some("7")
+    );
+    let rows = serde_json::json!([{"songname":"测试","singer":[{"name":"其他"}],"interval":200,"songmid":"a"},{"songname":"测试","singer":[{"name":"歌手"}],"interval":200,"songmid":"abc123"}]);
+    assert_eq!(
+        candidate(&s, rows.as_array().unwrap(), true).as_deref(),
+        Some("abc123")
+    );
 }

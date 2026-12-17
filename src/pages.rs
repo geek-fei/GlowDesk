@@ -37,6 +37,8 @@ impl Page {
 struct Drag {
     from: usize,
     to: usize,
+    offset: i32,
+    y: i32,
 }
 thread_local! {
     static ORDER:Cell<Order>=const{Cell::new(DEFAULT)};
@@ -72,6 +74,9 @@ pub fn load() {
             ORDER.set(parse(&s));
         }
     }
+}
+pub fn select_music() {
+    SELECTED.set(Some(Music));
 }
 pub fn reset() {
     SELECTED.set(None);
@@ -149,7 +154,7 @@ pub unsafe fn nav_click(h: HWND, x: i32, y: i32) -> bool {
     true
 }
 fn reordered(mut order: Order, drag: Drag) -> Order {
-    let Drag { from, to } = drag;
+    let Drag { from, to, .. } = drag;
     if from < to {
         order[from..=to].rotate_left(1);
     } else {
@@ -169,14 +174,23 @@ pub unsafe fn paint(g: &island::Canvas) {
         465,
         34,
         13,
-        0x806d60,
+        0x61544b,
         false,
         "上下拖动卡片调整顺序。灵动岛展开后，点击左右箭头或滚动翻页。",
     );
-    let mut n = 0;
-    for (i, p) in shown.into_iter().enumerate() {
-        let y = TOP + i as i32 * ROW;
+    // Draw the dragged card last, above its neighbours, preserving the grab point.
+    let mut indices = [0, 1, 2];
+    if let Some(d) = drag {
+        indices[d.to..].rotate_left(1);
+    }
+    for i in indices {
+        let p = shown[i];
         let moving = drag.is_some_and(|d| d.to == i);
+        let y = if moving {
+            drag.unwrap().y
+        } else {
+            TOP + i as i32 * ROW
+        };
         let color = if p.enabled() { 0xe36c31 } else { 0xa5978c };
         g.box_(
             198,
@@ -198,7 +212,7 @@ pub unsafe fn paint(g: &island::Canvas) {
             g.box_(216, y + 25 + j * 6, 16, 2, 1, 0xb3a89f);
         }
         let number = if p.enabled() {
-            n += 1;
+            let n = shown[..=i].iter().filter(|page| page.enabled()).count();
             format!("{n:02}")
         } else {
             "—".into()
@@ -206,11 +220,11 @@ pub unsafe fn paint(g: &island::Canvas) {
         g.text(244, y, 40, 65, 16, color, true, &number);
         g.text(297, y + 7, 206, 26, 15, 0x37281d, false, p.label());
         let desc = match p {
-            Music => "在「音乐与歌词」中开关",
+            Music => "在「岛体设置」中开关",
             Focus => "开始专注后自动加入",
             Memory => "在「时钟与专注」中开关",
         };
-        g.text(297, y + 32, 250, 24, 12, 0x806d60, false, desc);
+        g.text(297, y + 32, 250, 24, 12, 0x61544b, false, desc);
         g.text(
             557,
             y,
@@ -234,7 +248,7 @@ pub unsafe fn paint(g: &island::Canvas) {
         462,
         32,
         13,
-        0x806d60,
+        0x61544b,
         false,
         "日期和时间固定在顶栏。未启用的页面保留排序。按 Esc 取消拖动。",
     );
@@ -249,14 +263,20 @@ pub unsafe fn press(h: HWND, x: i32, y: i32) {
     let from = ((y - TOP) / ROW) as usize;
     SetCapture(h);
     if GetCapture() == h {
-        DRAG.set(Some(Drag { from, to: from }));
+        DRAG.set(Some(Drag {
+            from,
+            to: from,
+            offset: (y - TOP) % ROW,
+            y: TOP + from as i32 * ROW,
+        }));
         InvalidateRect(h, null(), 0);
     }
 }
 pub unsafe fn motion(h: HWND, y: i32) {
     if let Some(mut drag) = DRAG.get() {
-        drag.to = ((y - TOP) / ROW).clamp(0, DEFAULT.len() as i32 - 1) as usize;
-        if DRAG.get().unwrap().to != drag.to {
+        drag.y = (y - drag.offset).clamp(TOP, TOP + (DEFAULT.len() as i32 - 1) * ROW);
+        drag.to = ((drag.y - TOP + ROW / 2) / ROW) as usize;
+        if DRAG.get().unwrap().y != drag.y {
             DRAG.set(Some(drag));
             InvalidateRect(h, null(), 0);
         }
@@ -295,10 +315,29 @@ pub unsafe fn finish(h: HWND, commit: bool) -> bool {
 #[test]
 fn order_and_visibility() {
     assert_eq!(parse("date date unknown focus"), [Focus, Music, Memory]);
-    let order = reordered(DEFAULT, Drag { from: 0, to: 2 });
+    let order = reordered(
+        DEFAULT,
+        Drag {
+            from: 0,
+            to: 2,
+            offset: 0,
+            y: 0,
+        },
+    );
     assert_eq!(order, [Focus, Memory, Music]);
     assert_eq!(parse(&order.map(Page::key).join(" ")), order);
-    assert_eq!(reordered(order, Drag { from: 2, to: 0 }), DEFAULT);
+    assert_eq!(
+        reordered(
+            order,
+            Drag {
+                from: 2,
+                to: 0,
+                offset: 0,
+                y: 0
+            }
+        ),
+        DEFAULT
+    );
     ORDER.set(order);
     assert_eq!(active(), [Music]);
 }

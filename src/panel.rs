@@ -3,31 +3,92 @@ use island::Canvas;
 use theme::Target::{Board, Island};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 thread_local! {
+ static POSITION_DRAG:Cell<Option<placement::Position>>=const{Cell::new(None)};
+ static THUMB:Cell<Option<i32>>=const{Cell::new(None)};
  static SLIDE:Cell<bool>=const{Cell::new(false)};
  static WIN:Cell<HWND>=const{Cell::new(0)};
  static EDIT:Cell<HWND>=const{Cell::new(0)};
  static INDEX:Cell<usize>=const{Cell::new(0)};
  static TAB:Cell<usize>=const{Cell::new(0)};
 }
-const TABS: [&str; 10] = [
-    "通用",
-    "桌面格子",
-    "灵动岛",
+const TABS: [&str; 11] = [
+    "启动设置",
+    "格子管理",
+    "岛体设置",
     "时钟与专注",
     "眼睛表情",
     "灵动岛位置",
     "外观",
-    "音乐与歌词",
+    "音乐",
     "页面排序",
     "关于",
+    "格子显示",
 ];
+// Shared by painting and hit testing. Page identifiers stay stable across groups.
+const NAV: [(usize, i32, char, u32); 11] = [
+    (0, 34, '\u{e713}', 0xc36a32),
+    (6, 65, '\u{e790}', 0x217ad3),
+    (1, 123, '\u{e80a}', 0xb47613),
+    (10, 154, '\u{e7f4}', 0x967d12),
+    (2, 212, '\u{e9d9}', 0xce5c76),
+    (5, 243, '\u{e707}', 0xb87226),
+    (3, 274, '\u{e823}', 0x3970d6),
+    (4, 305, '\u{e899}', 0x7652d6),
+    (7, 336, '\u{e8d6}', 0xa845bb),
+    (8, 367, '\u{e8cb}', 0xa37428),
+    (9, 430, '\u{e946}', 0x806b5f),
+];
+fn navigation(x: i32, y: i32) -> Option<usize> {
+    if !(9..167).contains(&x) {
+        return None;
+    }
+    NAV.iter()
+        .find(|(_, top, _, _)| (*top..*top + 29).contains(&y))
+        .map(|v| v.0)
+}
+unsafe fn menu_icon(g: &Canvas, y: i32, symbol: char, color: u32) {
+    g.box_(19, y + 3, 23, 23, 6, color);
+    let font = CreateFontW(
+        -g.s(15),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        ANTIALIASED_QUALITY as u32,
+        0,
+        wide("Segoe MDL2 Assets").as_ptr(),
+    );
+    let old = SelectObject(g.dc, font);
+    SetTextColor(g.dc, 0xffffff);
+    let mut bounds = RECT {
+        left: g.s(19),
+        top: g.s(y + 3),
+        right: g.s(42),
+        bottom: g.s(y + 26),
+    };
+    DrawTextW(
+        g.dc,
+        &(symbol as u16),
+        1,
+        &mut bounds,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    SelectObject(g.dc, old);
+    DeleteObject(font);
+}
+
 type Row = (u16, &'static str, &'static str);
 fn rows(page: usize) -> &'static [Row] {
     match page {
-        0 => &[
-            (21, "登录时自动启动", "跟随当前 Windows 用户登录启动"),
+        0 => &[(21, "登录时自动启动", "跟随当前 Windows 用户登录启动")],
+        10 => &[
             (8, "启动时显示桌面格子", "关闭后仍可从托盘恢复"),
-            (1, "显示灵动岛", "关闭后可从托盘设置恢复"),
             (20, "显示全部格子", "将所有手动创建的格子调到前面"),
             (25, "隐藏全部格子", "收纳的文件仍在格子中"),
         ],
@@ -42,6 +103,7 @@ fn rows(page: usize) -> &'static [Row] {
             (31, "全部还原到桌面", "卸载前将所有收纳的文件移回桌面"),
         ],
         2 => &[
+            (1, "显示灵动岛", "关闭后可从托盘设置恢复"),
             (1024, "灵动岛音乐", "读取 Windows 媒体会话并显示播放控制"),
             (256, "悬停展开卡片", "展开后顶栏显示月日、星期和时间"),
             (110, "灵动岛位置", "选择上、下、左、右边缘，沿边拖动微调"),
@@ -58,17 +120,6 @@ fn rows(page: usize) -> &'static [Row] {
             (103, "心动", "两颗轻轻跳动的爱心"),
             (104, "困困", "闭眼休息，随呼吸轻轻起伏"),
         ],
-        7 => &[
-            (1024, "灵动岛音乐", "连接 Windows 媒体会话"),
-            (
-                120,
-                "听歌与唱歌表情",
-                "播放时优先显示耳机、哼唱和麦克风动画",
-            ),
-            (121, "同步歌词", "从本地 LRC 和岛仔歌词缓存中匹配"),
-            (122, "收起时显示歌词", "横向灵动岛用当前歌词替换日期和时间"),
-            (123, "联网匹配歌词", "本地未命中时向 LRCLIB 发送歌名和歌手"),
-        ],
         _ => &[
             (29, "检测更新", "连接 GitHub 检查公开发布的版本"),
             (30, "项目主页", "在浏览器中查看使用说明及源码"),
@@ -76,7 +127,7 @@ fn rows(page: usize) -> &'static [Row] {
     }
 }
 fn toggle(id: u16) -> bool {
-    matches!(id, 120..=123 | 1 | 2 | 4 | 8 | 21 | 32 | 256 | 512 | 1024)
+    matches!(id, 1 | 2 | 4 | 8 | 21 | 32 | 256 | 512 | 1024)
 }
 unsafe fn window(title: &str, w: i32, b: i32, proc: WNDPROC) -> HWND {
     let class = wide(title);
@@ -140,63 +191,51 @@ unsafe fn paint(h: HWND) {
     let g = Canvas::new(h);
     let tab = TAB.get();
     let ink = 0x37281d;
-    let muted = 0x806d60;
-    let blue = 0xe36c31;
+    let muted = 0x61544b;
+    let blue = 0xc45918;
     g.box_(0, 0, 697, 475, 0, 0xf9f7f5);
     g.box_(0, 0, 176, 475, 0, 0xf3efeb);
-    DrawIconEx(
-        g.dc,
-        g.s(18),
-        g.s(20),
-        logo(g.s(31)),
-        g.s(31),
-        g.s(31),
-        0,
-        0,
-        DI_NORMAL,
-    );
-    g.text(58, 17, 115, 36, 18, ink, false, "GlowDesk");
-    for (i, name) in TABS.iter().enumerate() {
-        let y = 73 + 35 * i as i32;
+    g.box_(14, 419, 148, 1, 0, 0xe1dcd6);
+    for (y, name) in [(12, "通用"), (101, "桌面格子"), (190, "灵动岛")] {
+        g.text(19, y, 140, 20, 12, muted, false, name);
+    }
+    for (i, y, symbol, color) in NAV {
         if tab == i {
-            g.box_(10, y, 156, 33, 10, 0xf9e4d6);
+            g.box_(9, y, 158, 29, 7, 0xe9dfd6);
         }
-        g.box_(
-            23,
-            y + 8,
-            18,
-            18,
-            6,
-            [
-                blue, 0xb58522, 0xe07791, 0x648feb, 0x9663ed, 0xc58f34, 0x498be7, 0x9b5dcc,
-                0xb68946, 0x8f7971,
-            ][i],
-        );
+        menu_icon(&g, y, symbol, color);
+        let label = TABS[i];
         g.text(
-            52,
+            51,
             y,
-            111,
-            33,
-            15,
-            if tab == i { blue } else { ink },
+            114,
+            29,
+            14,
+            if tab == i { ink } else { 0x373737 },
             false,
-            name,
+            label,
         );
     }
-    g.text(
-        22,
-        424,
-        130,
-        30,
-        13,
-        muted,
-        false,
-        &format!("浮光桌面  v{VERSION}"),
-    );
+    if tab == 9 {
+        g.text(
+            204,
+            244,
+            460,
+            26,
+            13,
+            muted,
+            false,
+            &format!("浮光桌面  v{VERSION}"),
+        );
+    }
     if tab == 3 {
         clock_page(&g);
     } else {
         g.text(204, 14, 470, 50, 23, ink, false, TABS[tab]);
+    }
+    if tab == 7 {
+        music_page(&g);
+        return;
     }
     if tab == 8 {
         pages::paint(&g);
@@ -261,6 +300,134 @@ unsafe fn paint(h: HWND) {
             g.box_(581, y + 17, 74, 34, 9, 0xf8efe6);
             g.text(581, y + 17, 74, 34, 14, blue, true, action);
         }
+    }
+}
+unsafe fn music_page(g: &Canvas) {
+    let ink = 0x29231e;
+    let gray = 0x585452;
+    let track = 0xede8e4;
+    let on = settings::music();
+    let text = if on { ink } else { 0x918d88 };
+    g.box_(198, 76, 474, 70, 12, 0xffffff);
+    g.box_(215, 93, 36, 36, 9, 0x7548f5);
+    g.text(215, 91, 36, 38, 23, 0xffffff, true, "♫");
+    g.text(264, 86, 190, 25, 16, ink, false, "音乐");
+    g.text(264, 111, 235, 23, 13, gray, false, "播放控制与同步歌词");
+    g.box_(535, 100, 55, 22, 11, if on { 0xe6f5e4 } else { track });
+    g.text(
+        535,
+        100,
+        55,
+        22,
+        12,
+        if on { 0x367f16 } else { gray },
+        true,
+        if on { "已开启" } else { "已关闭" },
+    );
+    g.box_(600, 96, 55, 30, 8, track);
+    g.text(
+        600,
+        96,
+        55,
+        30,
+        14,
+        ink,
+        true,
+        if on { "打开" } else { "开启" },
+    );
+    g.text(201, 154, 200, 26, 13, gray, false, "歌词");
+    g.box_(198, 183, 474, 232, 12, 0xffffff);
+    for y in [261, 329] {
+        g.box_(215, y, 440, 1, 0, 0xf0eae4);
+    }
+    for (y, title, id) in [(183, "岛上歌词", 122), (261, "展开时显示歌词", 121)] {
+        g.text(215, y + 9, 355, 24, 15, text, false, title);
+        let active = lyrics::enabled(id);
+        g.box_(
+            618,
+            y + 24,
+            37,
+            22,
+            11,
+            if active && on { 0x55ba2c } else { 0xd6d0ca },
+        );
+        g.box_(
+            621 + if active { 15 } else { 0 },
+            y + 27,
+            16,
+            16,
+            8,
+            0xffffff,
+        );
+    }
+    let hint = if on { gray } else { text };
+    g.text(
+        215,
+        216,
+        397,
+        20,
+        12,
+        hint,
+        false,
+        "播放时收起的岛显示当前句，其他常驻图标暂时隐藏。",
+    );
+    g.text(
+        215,
+        235,
+        397,
+        20,
+        12,
+        hint,
+        false,
+        "无同步歌词时显示封面和歌名。",
+    );
+    g.text(215, 294, 382, 22, 12, hint, false, "在播放器右侧同步滚动");
+    g.text(215, 344, 210, 30, 15, text, false, "时间偏移");
+    for (x, t) in [(505, "−"), (625, "+")] {
+        g.box_(x, 344, 30, 30, 15, track);
+        g.text(x, 344, 30, 30, 17, text, true, t);
+    }
+    g.box_(541, 344, 78, 30, 8, track);
+    g.text(
+        541,
+        344,
+        78,
+        30,
+        14,
+        text,
+        true,
+        &format!("{:.2} 秒", lyrics::advance() as f64 / 1000.),
+    );
+    g.text(
+        215,
+        380,
+        440,
+        24,
+        12,
+        hint,
+        false,
+        "歌词和歌声对不上时调整：正数提前，负数延后；默认提前 0.35 秒。",
+    );
+}
+unsafe fn music_click(x: i32, y: i32) {
+    let root = settings::ROOT.get();
+    if (600..655).contains(&x) && (96..126).contains(&y) {
+        if settings::music() {
+            island::open_music(root);
+        } else {
+            settings::action(1024);
+        }
+        return;
+    }
+    if !settings::music() || !(198..672).contains(&x) {
+        return;
+    }
+    match y {
+        183..=261 => settings::action(122),
+        262..329 => settings::action(121),
+        344..374 if (505..535).contains(&x) => lyrics::adjust(root, -1),
+        344..374 if (625..655).contains(&x) => lyrics::adjust(root, 1),
+        _ => {}
     }
 }
 fn rows_top(tab: usize) -> i32 {
@@ -443,7 +610,7 @@ unsafe fn color_page(g: &Canvas) {
         },
     );
     g.box_(296, 245, 180, 8, 4, track);
-    let knob = 296 + (b.size - 80) * 3;
+    let knob = THUMB.get().unwrap_or(296 + (b.size - 80) * 3);
     g.box_(knob - 12, 237, 24, 24, 12, gray);
     g.box_(knob - 11, 238, 22, 22, 11, track);
     g.box_(499, 234, 58, 30, 8, track);
@@ -455,7 +622,7 @@ unsafe fn color_page(g: &Canvas) {
         87,
         30,
         14,
-        if b.size == 100 { 0x999999 } else { ink },
+        if b.size == 100 { 0x726c65 } else { ink },
         true,
         "恢复默认",
     );
@@ -498,6 +665,7 @@ unsafe fn color_page(g: &Canvas) {
     }
 }
 unsafe fn slider(x: i32, save: bool) {
+    THUMB.set((!save).then_some(x.clamp(296, 476)));
     let mut b = theme::body();
     b.size = 80 + ((x - 296).clamp(0, 180) + 7) / 15 * 5;
     theme::apply(b, save);
@@ -530,13 +698,13 @@ unsafe fn position_page(g: &Canvas) {
     use placement::Edge::*;
     let p = placement::current();
     let ink = 0x37281d;
-    let blue = 0xe36c31;
+    let blue = 0xc45918;
     g.box_(198, 72, 474, 188, 14, 0xffffff);
     g.text(216, 80, 425, 32, 15, ink, false, "停靠边缘");
     for (i, edge) in placement::EDGES.iter().enumerate() {
         let x = 212 + i as i32 * 112;
         let selected = p.edge == *edge;
-        let color = if selected { blue } else { 0x806d60 };
+        let color = if selected { blue } else { 0x61544b };
         g.box_(x, 120, 106, 122, 11, if selected { blue } else { 0xe9e5e0 });
         g.box_(
             x + 2,
@@ -578,7 +746,7 @@ unsafe fn position_page(g: &Canvas) {
         166,
         26,
         13,
-        0x806d60,
+        0x61544b,
         false,
         &format!("{}  ·  {:.1}%", p.edge.name(), p.offset as f32 / 100.),
     );
@@ -610,7 +778,7 @@ unsafe fn position_page(g: &Canvas) {
         468,
         28,
         13,
-        0x806d60,
+        0x61544b,
         false,
         "拖动灵动岛沿边移动，靠近其他边缘时换边，居中时自动吸附。",
     );
@@ -620,7 +788,7 @@ unsafe fn position_page(g: &Canvas) {
         468,
         28,
         13,
-        0x806d60,
+        0x61544b,
         false,
         "松开自动保存，按 Esc 取消。方向按钮每次微调 8 个逻辑像素。",
     );
@@ -653,6 +821,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         WM_PAINT => paint(h),
         WM_ERASEBKGND => return 1,
         WM_DESTROY => WIN.set(0),
+        WM_LBUTTONDOWN | WM_MOUSEMOVE if TAB.get() == 5 => {
+            let dpi = GetDpiForWindow(h) as i32;
+            let x = l as i16 as i32 * 96 / dpi;
+            let y = (l >> 16) as i16 as i32 * 96 / dpi;
+            if msg == WM_LBUTTONDOWN && (213..=655).contains(&x) && (348..374).contains(&y) {
+                POSITION_DRAG.set(Some(placement::current()));
+                SetCapture(h);
+            }
+            if POSITION_DRAG.get().is_some() {
+                placement::preview(placement::Position::with_offset((x - 219) * 10000 / 430));
+                island::place(settings::ROOT.get());
+                InvalidateRect(h, null(), 0);
+            }
+        }
         WM_LBUTTONDOWN | WM_MOUSEMOVE if TAB.get() == 6 => {
             let dpi = GetDpiForWindow(h) as i32;
             let x = l as i16 as i32 * 96 / dpi;
@@ -676,7 +858,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if let Some(original) = POSITION_DRAG.take() {
+                placement::preview(original);
+                island::place(settings::ROOT.get());
+                InvalidateRect(h, null(), 0);
+                if msg == WM_CANCELMODE {
+                    ReleaseCapture();
+                }
+            }
             if SLIDE.replace(false) {
+                THUMB.set(None);
                 theme::apply(theme::body(), true);
                 if msg == WM_CANCELMODE {
                     ReleaseCapture();
@@ -685,12 +876,21 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             pages::finish(h, false);
         }
         WM_KEYDOWN if w == 27 => {
+            if POSITION_DRAG.get().is_some() {
+                ReleaseCapture();
+            }
             pages::finish(h, false);
         }
         WM_LBUTTONUP => {
             let scale = |v: i16| v as i32 * 96 / GetDpiForWindow(h) as i32;
             let x = scale(l as i16);
             let y = scale((l >> 16) as i16);
+            if POSITION_DRAG.take().is_some() {
+                ReleaseCapture();
+                placement::apply(placement::Position::with_offset((x - 219) * 10000 / 430));
+                InvalidateRect(h, null(), 0);
+                return 0;
+            }
             if SLIDE.replace(false) {
                 ReleaseCapture();
                 slider(x, true);
@@ -702,8 +902,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     return 0;
                 }
             }
-            if x < 176 && (73..423).contains(&y) {
-                TAB.set(((y - 73) / 35) as usize);
+            if let Some(page) = navigation(x, y) {
+                TAB.set(page);
             }
             if TAB.get() == 8 {
                 InvalidateRect(h, null(), 0);
@@ -712,6 +912,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             let top = rows_top(TAB.get());
             if TAB.get() == 3 && y < top {
                 clock_click(x, y);
+            } else if TAB.get() == 7 {
+                music_click(x, y);
             } else if TAB.get() == 6 {
                 color_click(x, y);
             } else if TAB.get() == 5 {
@@ -845,11 +1047,33 @@ unsafe extern "system" fn editor(h: HWND, msg: u32, w: usize, l: isize) -> isize
 pub unsafe fn test() {
     open();
     assert_ne!(WIN.get(), 0);
+    assert_eq!(navigation(45, 20), None);
+    assert_eq!(navigation(45, 419), None);
+    assert_eq!(navigation(45, 444), Some(9));
     for i in 0..TABS.len() {
+        let top = NAV.iter().find(|item| item.0 == i).unwrap().1;
+        assert_eq!(navigation(45, top + 14), Some(i));
         TAB.set(i);
         InvalidateRect(WIN.get(), null(), 0);
-        UpdateWindow(WIN.get());
+        SendMessageW(WIN.get(), WM_PAINT, 0, 0);
     }
+    TAB.set(7);
+    assert!(!lyrics::enabled(122) && lyrics::enabled(121));
+    music_click(630, 214);
+    music_click(630, 290);
+    assert!(lyrics::enabled(122) && !lyrics::enabled(121));
+    music_click(630, 214);
+    music_click(630, 290);
+    music_click(516, 356);
+    assert_eq!(lyrics::advance(), 250);
+    music_click(638, 356);
+    assert_eq!(lyrics::advance(), 350);
+    settings::action(1024);
+    music_click(630, 110);
+    assert!(settings::music());
+    music_click(630, 110);
+    assert_eq!(pages::current(), Some(pages::Page::Music));
+    island::collapse(settings::ROOT.get());
     TAB.set(8);
     pages::smoke_reorder(WIN.get());
     TAB.set(6);
@@ -887,6 +1111,16 @@ pub unsafe fn test() {
     assert!(!settings::eyes());
     color_click(628, 420);
     TAB.set(5);
+    let start = placement::current();
+    let point = |x: i32| {
+        let scale = |v: i32| (v * GetDpiForWindow(WIN.get()) as i32 / 96) as isize;
+        (scale(360) << 16) | scale(x)
+    };
+    SendMessageW(WIN.get(), WM_LBUTTONDOWN, 1, point(431));
+    SendMessageW(WIN.get(), WM_MOUSEMOVE, 1, point(285));
+    assert!(placement::current().offset < 2000);
+    SendMessageW(WIN.get(), WM_KEYDOWN, 27, 0);
+    assert_eq!(placement::current(), start);
     for (i, edge) in placement::EDGES.iter().enumerate() {
         position_click(250 + i as i32 * 112, 160);
         let p = placement::current();

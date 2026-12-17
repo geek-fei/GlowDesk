@@ -31,6 +31,11 @@ pub unsafe fn https_get(host: &str, path: &str) -> Option<String> {
     if server.0.is_null() {
         return None;
     }
+    let referer = match host {
+        "music.163.com" => wide("Referer: https://music.163.com/\r\n"),
+        "c.y.qq.com" => wide("Referer: https://y.qq.com/\r\n"),
+        _ => vec![],
+    };
     let request = Handle(WinHttpOpenRequest(
         server.0,
         wide("GET").as_ptr(),
@@ -41,7 +46,19 @@ pub unsafe fn https_get(host: &str, path: &str) -> Option<String> {
         WINHTTP_FLAG_SECURE,
     ));
     if request.0.is_null()
-        || WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0
+        || WinHttpSendRequest(
+            request.0,
+            if referer.is_empty() {
+                null()
+            } else {
+                referer.as_ptr()
+            },
+            referer.len().saturating_sub(1) as u32,
+            null(),
+            0,
+            0,
+            0,
+        ) == 0
         || WinHttpReceiveResponse(request.0, null_mut()) == 0
     {
         return None;

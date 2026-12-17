@@ -75,6 +75,7 @@ thread_local! {
  static MOTION:Cell<Option<Motion>>=const{Cell::new(None)};
  static FRAME:Cell<i32>=const{Cell::new(0)};
  static DRAG:Cell<Option<Drag>>=const{Cell::new(None)};
+ static OPEN_UNTIL:Cell<Option<Instant>>=const{Cell::new(None)};
  static EXPANDED:Cell<bool>=const{Cell::new(false)};
  static EYES:Cell<Option<Gaze>>=const{Cell::new(None)};
 }
@@ -83,7 +84,8 @@ pub struct Canvas {
     target: HDC,
     h: HWND,
     ps: PAINTSTRUCT,
-    bmp: HBITMAP,
+    surface: surface::Surface,
+    layer: Option<(i32, theme::Palette)>,
     old: HGDIOBJ,
     w: i32,
     b: i32,
@@ -96,15 +98,16 @@ impl Canvas {
         let mut r = zeroed();
         GetClientRect(h, &mut r);
         let dc = CreateCompatibleDC(target);
-        let bmp = CreateCompatibleBitmap(target, r.right, r.bottom);
-        let old = SelectObject(dc, bmp);
+        let surface = surface::Surface::new(target, r.right, r.bottom);
+        let old = SelectObject(dc, surface.bitmap);
         SetBkMode(dc, TRANSPARENT as i32);
         Self {
             dc,
             target,
             h,
             ps,
-            bmp,
+            surface,
+            layer: None,
             old,
             w: r.right,
             b: r.bottom,
@@ -115,21 +118,14 @@ impl Canvas {
         x * self.dpi / 96
     }
     pub unsafe fn box_(&self, x: i32, y: i32, w: i32, b: i32, r: i32, color: u32) {
-        let brush = CreateSolidBrush(color);
-        let prev = SelectObject(self.dc, brush);
-        let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
-        RoundRect(
-            self.dc,
+        self.surface.rect(
             self.s(x),
             self.s(y),
-            self.s(x + w) + 1,
-            self.s(y + b) + 1,
-            self.s(r * 2),
-            self.s(r * 2),
+            self.s(x + w),
+            self.s(y + b),
+            self.s(r),
+            color,
         );
-        SelectObject(self.dc, pen);
-        SelectObject(self.dc, prev);
-        DeleteObject(brush);
     }
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn text(
@@ -143,51 +139,37 @@ impl Canvas {
         center: bool,
         t: &str,
     ) {
-        let font = CreateFontW(
-            -self.s(size),
-            0,
-            0,
-            0,
+        self.surface.label(
+            RECT {
+                left: self.s(x),
+                top: self.s(y),
+                right: self.s(x + w),
+                bottom: self.s(y + b),
+            },
+            (size * self.dpi + 48) / 96,
             if size > 14 { 600 } else { 400 },
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
+            color,
+            t,
+            DT_VCENTER | DT_SINGLELINE | if center { DT_CENTER } else { 0 },
         );
-        let old = SelectObject(self.dc, font);
-        SetTextColor(self.dc, color);
-        let mut rect = RECT {
-            left: self.s(x),
-            top: self.s(y),
-            right: self.s(x + w),
-            bottom: self.s(y + b),
-        };
-        DrawTextW(
-            self.dc,
-            wide(t).as_ptr(),
-            -1,
-            &mut rect,
-            DT_VCENTER
-                | DT_SINGLELINE
-                | DT_END_ELLIPSIS
-                | DT_NOPREFIX
-                | if center { DT_CENTER } else { 0 },
-        );
-        SelectObject(self.dc, old);
-        DeleteObject(font);
     }
 }
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
-            BitBlt(self.target, 0, 0, self.w, self.b, self.dc, 0, 0, SRCCOPY);
+            if let Some((r, p)) = self.layer {
+                self.surface.present(
+                    self.h,
+                    self.dc,
+                    self.s(r),
+                    theme::body().notch.then(|| placement::current().edge),
+                    p,
+                );
+            } else {
+                BitBlt(self.target, 0, 0, self.w, self.b, self.dc, 0, 0, SRCCOPY);
+            }
             SelectObject(self.dc, self.old);
-            DeleteObject(self.bmp);
+
             DeleteDC(self.dc);
             EndPaint(self.h, &self.ps);
         }
@@ -276,25 +258,36 @@ unsafe fn resize(h: HWND) {
         b,
         SWP_NOACTIVATE | if panel::active() { SWP_NOZORDER } else { 0 },
     );
-    let radius = s(34 + if no_pages { 0 } else { f * 2 });
-    let r = radius / 2;
-    let mut bounds = (0, 0, w + 1, b + 1);
-    if theme::body().notch {
-        match p.edge {
-            Edge::Left => bounds.0 -= r,
-            Edge::Top => bounds.1 -= r,
-            Edge::Right => bounds.2 += r,
-            Edge::Bottom => bounds.3 += r,
-        }
-    }
-    SetWindowRgn(
-        h,
-        CreateRoundRectRgn(bounds.0, bounds.1, bounds.2, bounds.3, radius, radius),
-        1,
-    );
     InvalidateRect(h, null(), 0);
 }
+pub unsafe fn open_music(h: HWND) {
+    if IsWindowVisible(h) == 0 {
+        settings::action(1);
+    }
+    if IsWindowVisible(h) == 0 {
+        return;
+    }
+    pages::select_music();
+    OPEN_UNTIL.set(Some(Instant::now() + Duration::from_secs(5)));
+    EXPANDED.set(true);
+    FRAME.set(STEPS);
+    resize(h);
+    SetWindowPos(
+        h,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE,
+    );
+    SetTimer(h, 7, 100, None);
+    if !settings::smoke() {
+        tick(h);
+    }
+}
 pub unsafe fn place(h: HWND) {
+    OPEN_UNTIL.set(None);
     KillTimer(h, 7);
     FRAME.set(0);
     EXPANDED.set(false);
@@ -306,6 +299,7 @@ pub unsafe fn pages_changed(h: HWND) {
     }
 }
 pub unsafe fn collapse(h: HWND) {
+    OPEN_UNTIL.set(None);
     KillTimer(h, 7);
     EXPANDED.set(false);
     if FRAME.replace(0) > 0 {
@@ -492,6 +486,12 @@ pub unsafe fn poll(h: HWND) {
     let mut p = zeroed();
     GetCursorPos(&mut p);
     let inside = WindowFromPoint(p) == h;
+    if inside {
+        OPEN_UNTIL.set(None);
+    }
+    if OPEN_UNTIL.get().is_some_and(|t| Instant::now() < t) {
+        return;
+    }
     if EXPANDED.replace(inside) != inside {
         SetTimer(h, 7, 15, None);
     }
@@ -951,15 +951,16 @@ unsafe fn triangle(g: &Canvas, x: i32, y: i32, d: i32) {
 }
 unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
     let colors = theme::current();
-    let lyric = lyrics::line(t, false);
-    let size = if lyrics::enabled(121) { 36 } else { 48 };
+    let show = lyrics::enabled(121);
+    let size = if show { 36 } else { 48 };
     let text_x = x + 49 + size;
-    artwork(g, x + 39, y + 3, size, t);
+    let width = if show { 91 } else { 303 - size };
+    artwork(g, x + 39, y + 5, size, t);
     g.text(
         text_x,
-        y + 1,
-        303 - size,
-        21,
+        y + 3,
+        width,
+        24,
         15,
         colors.text,
         false,
@@ -971,9 +972,9 @@ unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
     );
     g.text(
         text_x,
-        y + 21,
-        303 - size,
-        18,
+        y + 27,
+        width,
+        20,
         12,
         colors.muted,
         false,
@@ -983,20 +984,27 @@ unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
             &t.artist
         },
     );
-    if let Some(text) = lyric {
-        let font = if text.chars().count() > 24 { 12 } else { 14 };
-        g.text(x + 37, y + 40, 318, 22, font, colors.text, true, &text);
-    } else if lyrics::enabled(121) {
-        g.text(
-            x + 37,
-            y + 40,
-            318,
-            22,
-            12,
-            colors.muted,
-            true,
-            lyrics::status(),
-        );
+    if show {
+        let left = x + 182;
+        if let Some(line) = lyrics::line(t, false) {
+            let (prev, next, slide) = lyrics::neighbours(t);
+            g.text(left, y + slide, 174, 18, 11, colors.muted, true, &prev);
+            g.text(left, y + 18 + slide, 174, 22, 13, colors.text, true, &line);
+            if slide <= 5 {
+                g.text(left, y + 40 + slide, 174, 18, 11, colors.muted, true, &next);
+            }
+        } else {
+            g.text(
+                left,
+                y + 14,
+                174,
+                28,
+                12,
+                colors.muted,
+                true,
+                lyrics::status(),
+            );
+        }
     }
     g.box_(x + 39, y + 65, 314, 4, 2, colors.hover);
     if t.duration > 0 {
@@ -1249,6 +1257,7 @@ pub unsafe fn paint(h: HWND) {
     } else {
         17 + FRAME.get()
     };
+    g.layer = Some((radius, colors));
     let centered = DRAG.get().is_some_and(|d| d.active) && placement::current().offset == 5000;
     g.box_(
         0,
@@ -1266,17 +1275,6 @@ pub unsafe fn paint(h: HWND) {
         return;
     }
     let (x, y) = header(width, height);
-    let dirty = g.ps.rcPaint;
-    if let Some(gaze) = EYES.get() {
-        if dirty.left >= g.s(x + 6)
-            && dirty.right <= g.s(x + 40)
-            && dirty.top >= g.s(y + 3)
-            && dirty.bottom <= g.s(y + 31)
-        {
-            draw_eyes(&g, x, y, gaze);
-            return;
-        }
-    }
     if matches!(
         theme::selected(theme::Target::Island),
         theme::STARS | theme::LENS | theme::SEA
@@ -1304,6 +1302,57 @@ pub unsafe fn paint(h: HWND) {
     } else {
         None
     };
+    if let Some(song) = track
+        .as_ref()
+        .filter(|t| t.playing && FRAME.get() == 0 && lyrics::enabled(122))
+    {
+        stop_eyes(h);
+        let line = lyrics::line(song, true);
+        let cover = line.is_none();
+        let label = line.as_deref().unwrap_or(&song.title);
+        if side() {
+            if cover {
+                artwork(&g, 5, 6, 26, song);
+            }
+            let start = if cover { 36 } else { 5 };
+            let count = if cover { 8 } else { 11 };
+            let chars: Vec<_> = label.chars().filter(|c| !c.is_whitespace()).collect();
+            let start = start + (height - start - (chars.len().min(count) as i32) * 13).max(0) / 2;
+            for (i, ch) in chars.iter().take(count).enumerate() {
+                let c = if i + 1 == count && chars.len() > count {
+                    '…'
+                } else {
+                    *ch
+                };
+                g.text(
+                    0,
+                    start + i as i32 * 13,
+                    width,
+                    13,
+                    12,
+                    colors.text,
+                    true,
+                    &c.to_string(),
+                );
+            }
+        } else {
+            if cover {
+                artwork(&g, x + 8, y + 4, 26, song);
+            }
+            let margin = if cover { 40 } else { 10 };
+            g.text(
+                x + margin,
+                y,
+                SMALL - margin - 10,
+                BAR,
+                14,
+                colors.text,
+                true,
+                label,
+            );
+        }
+        return;
+    }
     if !show_eyes() {
         stop_eyes(h);
     }
@@ -1387,26 +1436,18 @@ pub unsafe fn paint(h: HWND) {
             g.box_(l + 14, 140, 8, 3, 1, colors.accent);
         }
     } else {
-        let lyric = track
-            .as_ref()
-            .filter(|t| t.playing && FRAME.get() == 0 && lyrics::enabled(122))
-            .and_then(|t| lyrics::line(t, true));
-        if let Some(line) = lyric {
-            g.text(x + 42, y, 189, BAR, 13, colors.text, true, &line);
+        if mode == 0 {
+            g.text(x + 40, y, 190, BAR, 15, colors.text, true, &time);
         } else {
-            if mode == 0 {
-                g.text(x + 40, y, 190, BAR, 15, colors.text, true, &time);
-            } else {
-                match mode {
-                    1 => g.text(x + 40, y, 81, BAR, 12, colors.muted, true, lunar_text),
-                    2 => g.text(x + 40, y, 81, BAR, 11, colors.muted, true, &date),
-                    _ => {
-                        g.text(x + 40, y + 2, 81, 15, 11, colors.muted, true, &date);
-                        g.text(x + 40, y + 17, 81, 15, 11, colors.muted, true, lunar_text);
-                    }
+            match mode {
+                1 => g.text(x + 40, y, 81, BAR, 12, colors.muted, true, lunar_text),
+                2 => g.text(x + 40, y, 81, BAR, 11, colors.muted, true, &date),
+                _ => {
+                    g.text(x + 40, y + 2, 81, 15, 11, colors.muted, true, &date);
+                    g.text(x + 40, y + 17, 81, 15, 11, colors.muted, true, lunar_text);
                 }
-                g.text(x + 121, y, 114, BAR, 15, colors.text, true, &time);
             }
+            g.text(x + 121, y, 114, BAR, 15, colors.text, true, &time);
         }
         if let Some(end) = END.get() {
             let n = end.saturating_duration_since(Instant::now()).as_secs();
@@ -1508,6 +1549,10 @@ pub unsafe fn click(h: HWND, l: isize) {
         || pages::current() != Some(pages::Page::Music)
         || media::current().is_none()
     {
+        return;
+    }
+    if lyrics::enabled(121) && (182..356).contains(&x) && (0..60).contains(&y) {
+        lyrics::request_online(h);
         return;
     }
     if let Some(cmd) = control(x, y) {

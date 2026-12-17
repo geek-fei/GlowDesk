@@ -99,7 +99,7 @@ pub unsafe fn add() {
     append(format!("新格子 {}", i + 1));
     create(i);
     remember(i);
-    ShowWindow(card(i).hwnd.get(), SW_SHOWNOACTIVATE);
+    show_card(i, false);
 }
 pub fn title(i: usize) -> String {
     card(i).name.borrow().clone()
@@ -364,7 +364,7 @@ unsafe fn create(i: usize) {
     DragAcceptFiles(h, 1);
     SetWindowLongPtrW(h, GWLP_USERDATA, (i + 1) as isize);
     card(i).hwnd.set(h);
-    SetLayeredWindowAttributes(h, 0, theme::board_palette().alpha, LWA_ALPHA);
+
     position(i, true);
 }
 pub unsafe fn show(raise: bool) {
@@ -376,20 +376,29 @@ pub unsafe fn show(raise: bool) {
     }
 
     for i in 0..count() {
-        let h = card(i).hwnd.get();
-        if h != 0 {
-            ShowWindow(h, SW_SHOWNOACTIVATE);
-            SetWindowPos(
-                h,
-                if raise { HWND_TOP } else { HWND_BOTTOM },
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        show_card(i, raise);
     }
+}
+unsafe fn show_card(i: usize, raise: bool) {
+    let c = card(i);
+    let h = c.hwnd.get();
+    if h == 0 {
+        return;
+    }
+    // A per-pixel layered window has no visible surface or hit area until
+    // UpdateLayeredWindow submits its first frame. WM_PAINT may be deferred
+    // indefinitely behind other windows, even after ShowWindow succeeds.
+    render(h, &c);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    SetWindowPos(
+        h,
+        if raise { HWND_TOP } else { HWND_BOTTOM },
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    );
 }
 fn layout(c: &Card, w: i32, b: i32, n: usize, requested: i32) -> (i32, i32, i32) {
     if c.list.get() {
@@ -436,20 +445,20 @@ pub unsafe fn recolor() {
     for i in 0..count() {
         let h = card(i).hwnd.get();
         if h != 0 {
-            SetLayeredWindowAttributes(h, 0, theme::board_palette().alpha, LWA_ALPHA);
             InvalidateRect(h, null(), 0);
         }
     }
 }
-unsafe fn paint(h: HWND, c: &Card) {
+unsafe fn render(h: HWND, c: &Card) {
     let colors = theme::board_palette();
-    let mut ps = zeroed();
-    let target = BeginPaint(h, &mut ps);
     let mut r = zeroed();
     GetClientRect(h, &mut r);
-    let dc = CreateCompatibleDC(target);
-    let bmp = CreateCompatibleBitmap(target, r.right, r.bottom);
-    let old = SelectObject(dc, bmp);
+    if r.right <= 0 || r.bottom <= 0 {
+        return;
+    }
+    let dc = CreateCompatibleDC(0);
+    let surface = surface::Surface::new(dc, r.right, r.bottom);
+    let old = SelectObject(dc, surface.bitmap);
     let s = |v| unit(h, v);
     let (w, b) = size(h);
     let fill = |x, y, right, bottom, color| {
@@ -467,23 +476,8 @@ unsafe fn paint(h: HWND, c: &Card) {
         DeleteObject(brush);
     };
     let rounded = |x, y, right, bottom, radius, color| {
-        let brush = CreateSolidBrush(color);
-        let prev = SelectObject(dc, brush);
-        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        RoundRect(
-            dc,
-            s(x),
-            s(y),
-            s(right) + 1,
-            s(bottom) + 1,
-            s(radius * 2),
-            s(radius * 2),
-        );
-        SelectObject(dc, pen);
-        SelectObject(dc, prev);
-        DeleteObject(brush);
+        surface.rect(s(x), s(y), s(right), s(bottom), s(radius), color);
     };
-    // The window region clips the outer corners. Fill to its edges.
     fill(0, 0, w + 2, b + 2, colors.surface);
     fill(
         0,
@@ -495,54 +489,28 @@ unsafe fn paint(h: HWND, c: &Card) {
     // Keep the hit target wide while drawing a small outline lock.
     let locked = c.locked.get();
     let col = if locked { colors.accent } else { colors.muted };
-    let pen = CreatePen(PS_SOLID, s(1).max(1), col);
-    let old_pen = SelectObject(dc, pen);
-    let old_fill = SelectObject(dc, GetStockObject(NULL_BRUSH));
     let x = if locked { 17 } else { 21 };
-    RoundRect(dc, s(x), s(14), s(x + 8), s(25), s(8), s(8));
-    SelectObject(dc, old_fill);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
+    rounded(x, 14, x + 8, 25, 4, col);
+    rounded(x + 1, 15, x + 7, 24, 3, colors.header);
     fill(14, 19, 30, 25, colors.header);
     rounded(15, 19, 27, 29, 3, col);
     rounded(16, 20, 26, 28, 2, colors.header);
     rounded(20, 22, 22, 26, 1, col);
     SetBkMode(dc, TRANSPARENT as i32);
-    let font = |height, weight| {
-        CreateFontW(
-            -s(height),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
-        )
-    };
-    let head = font(14, 500);
-    let body = font(12, 400);
-    let prev = SelectObject(dc, head);
     let text = |x, y, x2, y2, color, t: &str, flags| {
-        SetTextColor(dc, color);
-        let mut rect = RECT {
-            left: s(x),
-            top: s(y),
-            right: s(x2),
-            bottom: s(y2),
-        };
-        DrawTextW(
-            dc,
-            wide(t).as_ptr(),
-            -1,
-            &mut rect,
-            DT_NOPREFIX | DT_END_ELLIPSIS | flags,
+        let title = x == 40 && y == 0;
+        surface.label(
+            RECT {
+                left: s(x),
+                top: s(y),
+                right: s(x2),
+                bottom: s(y2),
+            },
+            s(if title { 14 } else { 12 }),
+            if title { 600 } else { 400 },
+            color,
+            t,
+            flags,
         );
     };
     let center = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
@@ -560,7 +528,6 @@ unsafe fn paint(h: HWND, c: &Card) {
         DT_SINGLELINE | DT_VCENTER,
     );
     rounded(end, 11, end + badge, 33, 11, colors.hover);
-    SelectObject(dc, body);
     text(
         end,
         0,
@@ -570,19 +537,10 @@ unsafe fn paint(h: HWND, c: &Card) {
         &n.to_string(),
         center,
     );
-    SelectObject(dc, head);
     for dx in [-5, 0, 5] {
         rounded(w - 61 + dx, 21, w - 59 + dx, 23, 1, colors.muted);
     }
-    let pen = CreatePen(PS_SOLID, s(2).max(1), colors.muted);
-    let before = SelectObject(dc, pen);
-    let sign = if c.fold.get() { 1 } else { -1 };
-    MoveToEx(dc, s(w - 25), s(22 - 3 * sign), null_mut());
-    LineTo(dc, s(w - 20), s(22 + 3 * sign));
-    LineTo(dc, s(w - 15), s(22 - 3 * sign));
-    SelectObject(dc, before);
-    DeleteObject(pen);
-    SelectObject(dc, body);
+    surface.chevron(s(w - 20), s(22), s(5), c.fold.get(), colors.muted);
     let row = if c.list.get() { LIST_ROW } else { ROW };
     if !c.fold.get() {
         let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
@@ -679,14 +637,10 @@ unsafe fn paint(h: HWND, c: &Card) {
             fill(w - 5, y, w - 2, y + thumb, colors.accent);
         }
     }
-    BitBlt(target, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, prev);
+    surface.present(h, dc, s(15), None, colors);
     SelectObject(dc, old);
-    DeleteObject(head);
-    DeleteObject(body);
-    DeleteObject(bmp);
+
     DeleteDC(dc);
-    EndPaint(h, &ps);
 }
 unsafe fn fold(i: usize, c: &Card) {
     let h = c.hwnd.get();
@@ -921,7 +875,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     let x = scale(l as i16 as i32);
     let y = scale((l >> 16) as i16 as i32);
     match msg {
-        WM_PAINT => paint(h, &c),
+        WM_PAINT => {
+            let mut ps = zeroed();
+            BeginPaint(h, &mut ps);
+            render(h, &c);
+            EndPaint(h, &ps);
+        }
         WM_DROPFILES => dropped(i, w as HDROP),
         WM_SYSCOMMAND if c.locked.get() && matches!(w as u32 & 0xfff0, SC_MOVE | SC_SIZE) => {
             return 0
@@ -971,12 +930,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             if !c.fold.get() {
                 c.height.set(r.bottom);
             }
-            let d = unit(h, 30);
-            SetWindowRgn(
-                h,
-                CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, d, d),
-                1,
-            );
             InvalidateRect(h, null(), 0);
         }
         WM_EXITSIZEMOVE => {
@@ -1078,6 +1031,10 @@ pub unsafe fn test_panel() -> bool {
     add();
     rename(1, "测试格子");
     assert_eq!(title(1), "测试格子");
+    hide();
+    assert_eq!(IsWindowVisible(card(1).hwnd.get()), 0);
+    open();
+    assert_ne!(IsWindowVisible(card(1).hwnd.get()), 0);
     let st = Store::current().unwrap();
     std::fs::create_dir_all(st.desktop()).unwrap();
     let path = st.desktop().join("测试文件.txt");

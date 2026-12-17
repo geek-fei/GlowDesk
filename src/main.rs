@@ -4,6 +4,7 @@ mod island;
 mod lyrics;
 mod media;
 mod placement;
+mod surface;
 mod theme;
 const MEDIA_READY: u32 = WM_APP + 71;
 mod pages;

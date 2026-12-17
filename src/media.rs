@@ -14,6 +14,7 @@ pub const SIDE: i32 = 112;
 #[derive(Default, Clone)]
 pub struct Track {
     pub title: String,
+    pub qq: bool,
     pub artist: String,
     pub playing: bool,
     pub position: i64,
@@ -116,6 +117,12 @@ fn read(manager: &Manager, cmd: Command) -> Result<Track> {
         .and_then(|t| t.cover)
         .or_else(|| decode(&props).ok());
     let mut track = Track {
+        qq: session
+            .SourceAppUserModelId()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("qqmusic"),
         title,
         artist,
         playing,

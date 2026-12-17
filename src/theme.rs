@@ -34,28 +34,28 @@ pub const BOARD: [Palette; 4] = [
     palette(
         "经典黑",
         [
-            0x000000, 0x111111, 0x343434, 0x303030, 0xffffff, 0xc3c3c8, 0x8dccff,
+            0x000000, 0x111111, 0x343434, 0x303030, 0xffffff, 0xd9d9df, 0x8dccff,
         ],
         255,
     ),
     palette(
         "奶油",
         [
-            0xfff3e4, 0xffe8cc, 0xd9b890, 0xf8d7af, 0x2e2016, 0x73543a, 0xc45708,
+            0xfff3e4, 0xffe8cc, 0xd9b890, 0xf8d7af, 0x2e2016, 0x61432c, 0xc45708,
         ],
         251,
     ),
     palette(
         "浅色玻璃",
         [
-            0xffffff, 0xf4f7fc, 0xc4ccd8, 0xdce8fa, 0x16161a, 0x4a5364, 0x0a70e6,
+            0xffffff, 0xf4f7fc, 0xc4ccd8, 0xdce8fa, 0x16161a, 0x343e50, 0x0a70e6,
         ],
         226,
     ),
     palette(
         "深色玻璃",
         [
-            0x111214, 0x1d1e20, 0x454648, 0x353639, 0xfafafa, 0xc5c8d0, 0x7cc1ff,
+            0x111214, 0x1d1e20, 0x454648, 0x353639, 0xfafafa, 0xe0e3ec, 0x7cc1ff,
         ],
         223,
     ),
@@ -206,7 +206,7 @@ pub unsafe fn apply(b: Body, save: bool) {
 }
 unsafe fn apply_surface(h: HWND) {
     let skin = selected(Target::Island);
-    SetLayeredWindowAttributes(h, 0, ALL[skin].alpha, LWA_ALPHA);
+
     // Optional Windows backdrop blur. Retain the translucent tint on older systems.
     #[repr(C)]
     struct Attribute {
