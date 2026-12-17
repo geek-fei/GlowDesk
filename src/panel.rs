@@ -370,7 +370,7 @@ unsafe fn clock_click(x: i32, y: i32) {
     }
 }
 fn swatch(i: usize) -> (i32, i32) {
-    (296 + 89 * i as i32, 83)
+    (296 + 89 * (i % 4) as i32, 81 + 38 * (i / 4) as i32)
 }
 unsafe fn color_page(g: &Canvas) {
     let b = theme::body();
@@ -381,14 +381,12 @@ unsafe fn color_page(g: &Canvas) {
     let note = |y, t: &str| g.text(215, y, 443, 24, 13, gray, false, t);
     g.text(204, 53, 400, 24, 14, gray, false, "皮肤与岛体外观");
     g.box_(198, 77, 474, 217, 13, 0xffffff);
-    for y in [161, 222] {
-        g.box_(215, y, 440, 1, 0, track);
-    }
+    g.box_(215, 195, 440, 1, 0, track);
     for (y, title) in [
-        (87, "灵动岛"),
-        (127, "桌面格子"),
-        (169, "岛体形状"),
-        (230, "大小"),
+        (104, "灵动岛"),
+        (162, "桌面格子"),
+        (199, "岛体形状"),
+        (235, "大小"),
     ] {
         label(215, y, 78, title);
     }
@@ -413,27 +411,47 @@ unsafe fn color_page(g: &Canvas) {
         }
     };
     let names = theme::ALL.map(|p| p.name);
-    segment(83, 4, theme::selected(Island), &names);
-    segment(123, 4, theme::selected(Board), &names);
-    segment(165, 2, usize::from(!b.notch), &["刘海", "胶囊"]);
-    note(
-        199,
+    let skin = theme::selected(Island);
+    for row in 0..2 {
+        let start = row * 4;
+        segment(
+            swatch(start).1,
+            4,
+            skin.wrapping_sub(start),
+            &names[start..start + 4],
+        );
+    }
+    segment(
+        158,
+        4,
+        theme::selected(Board),
+        &theme::BOARD.map(|p| p.name),
+    );
+    segment(196, 2, usize::from(!b.notch), &["刘海", "胶囊"]);
+    g.text(
+        489,
+        197,
+        170,
+        36,
+        13,
+        gray,
+        false,
         if b.notch {
-            "贴合屏幕边缘，靠边一侧平直，另一侧圆润。"
+            "贴合屏幕边缘"
         } else {
-            "悬浮在屏幕边缘内侧，四角圆润，收起时是完整的胶囊。"
+            "悬浮在屏幕内侧"
         },
     );
-    g.box_(296, 240, 180, 8, 4, track);
+    g.box_(296, 245, 180, 8, 4, track);
     let knob = 296 + (b.size - 80) * 3;
-    g.box_(knob - 12, 232, 24, 24, 12, gray);
-    g.box_(knob - 11, 233, 22, 22, 11, track);
-    g.box_(499, 229, 58, 30, 8, track);
-    g.text(499, 229, 58, 30, 14, ink, true, &format!("{}%", b.size));
-    g.box_(567, 229, 87, 30, 8, 0xf5f3f1);
+    g.box_(knob - 12, 237, 24, 24, 12, gray);
+    g.box_(knob - 11, 238, 22, 22, 11, track);
+    g.box_(499, 234, 58, 30, 8, track);
+    g.text(499, 234, 58, 30, 14, ink, true, &format!("{}%", b.size));
+    g.box_(567, 234, 87, 30, 8, 0xf5f3f1);
     g.text(
         567,
-        229,
+        234,
         87,
         30,
         14,
@@ -441,7 +459,19 @@ unsafe fn color_page(g: &Canvas) {
         true,
         "恢复默认",
     );
-    note(262, "只影响岛体，放大后文字和图标依旧清晰。");
+    note(
+        266,
+        [
+            "经典 · 纯黑底色，白色文字。",
+            "奶油 · 暖白底色，深棕文字与橙色点缀。",
+            "毛玻璃·浅 · 浅色半透明背景，深色文字。",
+            "毛玻璃·深 · 深色半透明背景，白色文字。",
+            "悬浮云 · 跟随音乐封面换色，进度条带渐隐光尾。",
+            "星雨 · 墨黑底色，微光颗粒从上往下落。",
+            "玻璃透镜 · 暖白与冰蓝光纹掠过暗色玻璃。",
+            "深海 · 蓝紫薄雾中，微光和气泡缓慢浮动。",
+        ][skin],
+    );
     g.text(204, 299, 400, 27, 14, gray, false, "岛体显示");
     g.box_(198, 327, 474, 132, 13, 0xffffff);
     g.box_(215, 392, 440, 1, 0, track);
@@ -476,13 +506,15 @@ unsafe fn slider(x: i32, save: bool) {
 unsafe fn color_click(x: i32, y: i32) {
     let mut b = theme::body();
     match y {
-        83..=118 if (296..652).contains(&x) => theme::select(Island, ((x - 296) / 89) as usize),
-        123..=158 if (296..652).contains(&x) => theme::select(Board, ((x - 296) / 89) as usize),
-        165..=200 if (296..474).contains(&x) => {
+        81..=116 | 119..=154 if (296..652).contains(&x) => {
+            theme::select(Island, (((y - 81) / 38) * 4 + (x - 296) / 89) as usize)
+        }
+        158..=193 if (296..652).contains(&x) => theme::select(Board, ((x - 296) / 89) as usize),
+        196..=231 if (296..474).contains(&x) => {
             b.notch = x < 385;
             theme::apply(b, true);
         }
-        229..=259 if (567..654).contains(&x) => {
+        233..=263 if (567..654).contains(&x) => {
             b.size = 100;
             theme::apply(b, true);
         }
@@ -625,7 +657,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             let dpi = GetDpiForWindow(h) as i32;
             let x = l as i16 as i32 * 96 / dpi;
             let y = (l >> 16) as i16 as i32 * 96 / dpi;
-            if msg == WM_LBUTTONDOWN && (284..489).contains(&x) && (228..260).contains(&y) {
+            if msg == WM_LBUTTONDOWN && (284..489).contains(&x) && (232..264).contains(&y) {
                 SLIDE.set(true);
                 SetCapture(h);
             }
@@ -828,8 +860,8 @@ pub unsafe fn test() {
         color_click(x + 50, y + 20);
         assert_eq!(theme::selected(Island), i);
         assert_eq!(theme::selected(Board), previous);
-        color_click(swatch(3 - i).0 + 50, 140);
-        assert_eq!(theme::selected(Board), 3 - i);
+        color_click(swatch(3 - i % 4).0 + 50, 175);
+        assert_eq!(theme::selected(Board), 3 - i % 4);
         assert_eq!(theme::selected(Island), i);
         InvalidateRect(WIN.get(), null(), 0);
         UpdateWindow(WIN.get());
@@ -837,7 +869,7 @@ pub unsafe fn test() {
     }
     theme::select(Island, 0);
     theme::select(Board, 0);
-    color_click(310, 166);
+    color_click(310, 210);
     assert!(theme::body().notch);
     slider(476, true);
     assert_eq!(theme::body().size, 140);
@@ -847,7 +879,7 @@ pub unsafe fn test() {
     GetClientRect(settings::ROOT.get(), &mut line);
     assert!(line.right.min(line.bottom) < line.right.max(line.bottom) / 10);
     color_click(628, 355);
-    color_click(425, 166);
+    color_click(425, 210);
     color_click(601, 243);
     assert_eq!(theme::body().size, 100);
     assert!(!theme::body().notch);

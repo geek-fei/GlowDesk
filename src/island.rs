@@ -1003,6 +1003,14 @@ unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
         let width = (314 * t.position / t.duration) as i32;
         if width > 0 {
             g.box_(x + 39, y + 65, width, 4, 2, colors.text);
+            if theme::selected(theme::Target::Island) == theme::CLOUD {
+                let tail = width.min(56);
+                for i in 0..tail {
+                    let c = blend(colors.hover, colors.accent, (i + 1) as f32 / tail as f32);
+                    g.box_(x + 39 + width - tail + i, y + 65, 1, 4, 0, c);
+                }
+                g.box_(x + 36 + width, y + 64, 6, 6, 3, colors.text);
+            }
         }
         g.text(
             x + 24,
@@ -1037,6 +1045,129 @@ unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
     } else {
         triangle(g, x + 192, y + 90, 1);
     }
+}
+pub unsafe fn animate_skin(h: HWND) {
+    if !thin() && IsWindowVisible(h) != 0 {
+        InvalidateRect(h, null(), 0);
+    }
+}
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0., 1.);
+    let mix = |i: u32| {
+        let x = ((a >> i) & 255) as f32;
+        let y = ((b >> i) & 255) as f32;
+        ((x + (y - x) * t) as u32) << i
+    };
+    mix(0) | mix(8) | mix(16)
+}
+unsafe fn animated_surface(g: &Canvas, w: i32, h: i32, hx: i32, hy: i32, p: theme::Palette) {
+    use theme::{LENS, SEA, STARS};
+    thread_local! {static START:Instant=Instant::now();}
+    let t = START.with(|s| s.elapsed().as_secs_f32());
+    let skin = theme::selected(theme::Target::Island);
+    let mut pixels = vec![p.surface; (w * h) as usize];
+    let cursor = MOTION.get().filter(|m| m.glow > 0.01).map(|m| {
+        let mut pt = m.cursor;
+        ScreenToClient(g.h, &mut pt);
+        (pt.x * 96 / g.dpi, pt.y * 96 / g.dpi, m.glow)
+    });
+    if skin != STARS {
+        let drift = (t * 0.62).sin();
+        for j in 0..h {
+            let y = j as f32 / h as f32;
+            for i in 0..w {
+                let x = i as f32 / w as f32;
+                let c = if skin == LENS {
+                    let u = x + y * 0.16 - 0.45 - 0.55 * drift;
+                    let a = (1. - u.abs() * 6.).max(0.);
+                    let b = (1. - (u - 0.24).abs() * 16.).max(0.);
+                    blend(
+                        blend(p.surface, 0xffcd80, a * a * 0.29),
+                        0xd9f4ff,
+                        b * b * 0.28,
+                    )
+                } else {
+                    let a = (1. - (x - 0.65 - drift * 0.22).abs() * 1.6).max(0.);
+                    blend(
+                        blend(p.surface, 0x993647, a * y * 0.67),
+                        0xc36814,
+                        (1. - y) * (1. - x) * 0.48,
+                    )
+                };
+                pixels[(j * w + i) as usize] = c;
+            }
+        }
+    }
+    if skin != LENS {
+        for k in 0..(w * h / 360).max(18) {
+            let rnd = |n: u32| {
+                let a = (k as u32 * 7 + n).wrapping_mul(2654435769);
+                (a ^ (a >> 16)).wrapping_mul(2246822519) as f32 / u32::MAX as f32
+            };
+            let phase = rnd(1) * 6.28;
+            let bubble = skin == SEA && k % 5 == 0;
+            let r = if bubble {
+                2. + rnd(2) * 3.
+            } else {
+                0.7 + rnd(2) * 1.1
+            };
+            let x = w as f32 * rnd(3) + (phase + t * 0.65).sin() * if bubble { 6. } else { 1.5 };
+            let speed = if skin == SEA {
+                -4. - 8. * rnd(4)
+            } else {
+                8. + 21. * rnd(4)
+            };
+            let span = h as f32 + 12.;
+            let y = (rnd(5) * span + t * speed).rem_euclid(span) - 6.;
+            let reach = r.ceil() as i32 + 1;
+            for j in (y as i32 - reach).max(0)..=(y as i32 + reach).min(h - 1) {
+                for i in (x as i32 - reach).max(0)..=(x as i32 + reach).min(w - 1) {
+                    let d = ((i as f32 - x).powi(2) + (j as f32 - y).powi(2)).sqrt();
+                    let alpha = if bubble {
+                        (1. - (d - r).abs()).max(0.) * 0.24
+                    } else {
+                        (1. - d / r).max(0.) * (0.45 + 0.22 * (phase + t * 1.6).sin())
+                    };
+                    let px = &mut pixels[(j * w + i) as usize];
+                    *px = blend(*px, 0xffe7bf, alpha);
+                }
+            }
+        }
+    }
+    for (idx, c) in pixels.iter_mut().enumerate() {
+        let x = idx as i32 % w;
+        let y = idx as i32 / w;
+        if let Some((cx, cy, glow)) = cursor {
+            let fade = (1. - ((cx - x).pow(2) + (cy - y).pow(2)) as f32 / 3600.).max(0.);
+            *c = blend(*c, p.accent, 0.2 * glow * fade * fade);
+        }
+        let dist = ((x - hx - 23).abs() - 18).max((y - hy - 17).abs() - 15);
+        if dist < 10 {
+            *c = blend(p.surface, *c, dist as f32 / 10.);
+        }
+        *c = c.swap_bytes() >> 8;
+    }
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    StretchDIBits(
+        g.dc,
+        0,
+        0,
+        g.w,
+        g.b,
+        0,
+        0,
+        w,
+        h,
+        pixels.as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
 }
 // Clip the moving highlight to the capsule, leaving the eye bitmap's background uniform.
 unsafe fn spotlight(
@@ -1146,7 +1277,15 @@ pub unsafe fn paint(h: HWND) {
             return;
         }
     }
-    spotlight(&g, width, height, radius, x, y, colors);
+    if matches!(
+        theme::selected(theme::Target::Island),
+        theme::STARS | theme::LENS | theme::SEA
+    ) && !centered
+    {
+        animated_surface(&g, width, height, x, y, colors);
+    } else {
+        spotlight(&g, width, height, radius, x, y, colors);
+    }
     let mut t = zeroed();
     GetLocalTime(&mut t);
     let format = clock::current();

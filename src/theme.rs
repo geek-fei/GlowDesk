@@ -1,4 +1,5 @@
 use super::*;
+use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub name: &'static str,
@@ -29,7 +30,7 @@ const fn palette(name: &'static str, c: [u32; 7], alpha: u8) -> Palette {
     }
 }
 const DEFAULT: usize = 0;
-pub const ALL: [Palette; 4] = [
+pub const BOARD: [Palette; 4] = [
     palette(
         "经典黑",
         [
@@ -59,6 +60,55 @@ pub const ALL: [Palette; 4] = [
         223,
     ),
 ];
+pub const CLOUD: usize = 4;
+pub const STARS: usize = 5;
+pub const LENS: usize = 6;
+pub const SEA: usize = 7;
+pub const ALL: [Palette; 8] = [
+    Palette {
+        name: "经典",
+        ..BOARD[0]
+    },
+    BOARD[1],
+    Palette {
+        name: "毛玻璃·浅",
+        alpha: 205,
+        ..BOARD[2]
+    },
+    Palette {
+        name: "毛玻璃·深",
+        alpha: 203,
+        ..BOARD[3]
+    },
+    palette(
+        "悬浮云",
+        [
+            0x383a41, 0x373940, 0x595c68, 0x646773, 0xffffff, 0xe4e6ef, 0xc1dcff,
+        ],
+        210,
+    ),
+    palette(
+        "星雨",
+        [
+            0x06070e, 0x12131c, 0x272939, 0x292a3b, 0xffffff, 0xc9cde3, 0xa8baff,
+        ],
+        255,
+    ),
+    palette(
+        "玻璃透镜",
+        [
+            0x121d2b, 0x1e2531, 0x455865, 0x364859, 0xffffff, 0xe1efff, 0x94dcff,
+        ],
+        190,
+    ),
+    palette(
+        "深海",
+        [
+            0x081435, 0x12244a, 0x293956, 0x234065, 0xf5faff, 0xc7dcff, 0x70d6ff,
+        ],
+        247,
+    ),
+];
 #[derive(Clone, Copy)]
 pub enum Target {
     Island,
@@ -80,16 +130,35 @@ fn parse(s: &str) -> [usize; 2] {
             .unwrap_or(DEFAULT)
     });
     let island = fields.next().unwrap_or(DEFAULT);
-    [island, fields.next().unwrap_or(island)]
+    let board = fields.next().unwrap_or(island);
+    [island, if board < BOARD.len() { board } else { DEFAULT }]
 }
 pub fn selected(target: Target) -> usize {
     PICK.get()[target as usize]
 }
 pub fn current() -> Palette {
-    ALL[selected(Target::Island)]
+    let skin = selected(Target::Island);
+    let mut p = ALL[skin];
+    if skin == CLOUD && settings::music() {
+        if let Some(pixels) = media::current().and_then(|t| t.cover) {
+            let mut sum = [0u32; 3];
+            let mut n = 0;
+            for px in pixels.chunks_exact(4).step_by(41) {
+                for i in 0..3 {
+                    sum[i] += px[2 - i] as u32;
+                }
+                n += 1;
+            }
+            if n > 0 {
+                let [r, g, b] = sum.map(|c| 24 + c / (n * 3));
+                p.surface = r | (g << 8) | (b << 16);
+            }
+        }
+    }
+    p
 }
 pub fn board_palette() -> Palette {
-    ALL[selected(Target::Board)]
+    BOARD[selected(Target::Board)]
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
@@ -135,6 +204,43 @@ pub unsafe fn apply(b: Body, save: bool) {
         island::place(h);
     }
 }
+unsafe fn apply_surface(h: HWND) {
+    let skin = selected(Target::Island);
+    SetLayeredWindowAttributes(h, 0, ALL[skin].alpha, LWA_ALPHA);
+    // Optional Windows backdrop blur. Retain the translucent tint on older systems.
+    #[repr(C)]
+    struct Attribute {
+        kind: u32,
+        data: *const i32,
+        size: usize,
+    }
+    let user = GetModuleHandleW(wide("user32.dll").as_ptr());
+    if let Some(proc) = GetProcAddress(user, b"SetWindowCompositionAttribute\0".as_ptr()) {
+        let set: unsafe extern "system" fn(HWND, *const Attribute) -> i32 =
+            std::mem::transmute(proc);
+        let policy = [
+            if matches!(skin, 2 | 3 | LENS) {
+                3i32
+            } else {
+                0
+            },
+            0,
+            0,
+            0,
+        ];
+        let attr = Attribute {
+            kind: 19,
+            data: policy.as_ptr(),
+            size: std::mem::size_of_val(&policy),
+        };
+        set(h, &attr);
+    }
+    if matches!(skin, STARS | LENS | SEA) {
+        SetTimer(h, 11, 33, None);
+    } else {
+        KillTimer(h, 11);
+    }
+}
 pub unsafe fn init(h: HWND) {
     if !settings::smoke() {
         if let Some(b) = body_path()
@@ -149,7 +255,7 @@ pub unsafe fn init(h: HWND) {
             PICK.set(parse(&s));
         }
     }
-    SetLayeredWindowAttributes(h, 0, current().alpha, LWA_ALPHA);
+    apply_surface(h);
 }
 pub unsafe fn select(target: Target, index: usize) {
     let mut picks = PICK.get();
@@ -167,7 +273,7 @@ pub unsafe fn select(target: Target, index: usize) {
     PICK.set(picks);
     match target {
         Target::Island => {
-            SetLayeredWindowAttributes(h, 0, current().alpha, LWA_ALPHA);
+            apply_surface(h);
             InvalidateRect(h, null(), 0);
         }
         Target::Board => board::recolor(),
@@ -175,14 +281,16 @@ pub unsafe fn select(target: Target, index: usize) {
 }
 #[test]
 fn independent_palettes() {
-    assert_eq!(ALL[DEFAULT].name, "经典黑");
+    assert_eq!(ALL[DEFAULT].name, "经典");
     for i in 0..ALL.len() {
-        assert_eq!(parse(&i.to_string()), [i, i]);
-        for j in 0..ALL.len() {
+        if i < BOARD.len() {
+            assert_eq!(parse(&i.to_string()), [i, i]);
+        }
+        for j in 0..BOARD.len() {
             assert_eq!(parse(&format!("{i} {j}")), [i, j]);
         }
     }
-    assert_eq!(parse("7 2"), [DEFAULT, 2]);
-    assert_eq!(parse("3 bad"), [3, DEFAULT]);
+    assert_eq!(parse("8 2"), [DEFAULT, 2]);
+    assert_eq!(parse("3 7"), [3, DEFAULT]);
     assert_eq!(parse(""), [DEFAULT; 2]);
 }
