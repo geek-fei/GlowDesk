@@ -3,6 +3,7 @@ use island::Canvas;
 use theme::Target::{Board, Island};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 thread_local! {
+ static EXTRA:Cell<i32>=const{Cell::new(0)};
  static POSITION_DRAG:Cell<Option<placement::Position>>=const{Cell::new(None)};
  static THUMB:Cell<Option<i32>>=const{Cell::new(None)};
  static SLIDE:Cell<bool>=const{Cell::new(false)};
@@ -24,11 +25,18 @@ const NAV: [(usize, i32, char, u32, &str); 10] = [
     (2, 376, '\u{e916}', 0x327ee8, "专注"),
     (9, 430, '\u{e946}', 0x806b5f, "关于"),
 ];
+pub(super) fn extra() -> i32 {
+    EXTRA.get()
+}
+fn nav_rows() -> impl Iterator<Item = (usize, i32, char, u32, &'static str)> {
+    NAV.into_iter()
+        .map(|(i, y, c, color, title)| (i, if i == 9 { y + extra() } else { y }, c, color, title))
+}
 fn navigation(x: i32, y: i32) -> Option<usize> {
     if !(9..167).contains(&x) {
         return None;
     }
-    NAV.iter()
+    nav_rows()
         .find(|(_, top, ..)| (*top..*top + 29).contains(&y))
         .map(|v| v.0)
 }
@@ -128,6 +136,7 @@ type Section = (&'static str, i32, usize, i32);
 fn sections(tab: usize) -> &'static [Section] {
     match tab {
         0 => &[("启动", 92, 2, 70), ("灵动岛", 282, 2, 70)],
+        1 if extra() >= 72 => &[("格子与显示", 88, 3, 65), ("布局与文件", 331, 3, 65)],
         1 => &[("格子与显示", 84, 3, 55), ("布局与文件", 291, 3, 55)],
         9 => &[("", 76, 2, 72)],
         _ => &[],
@@ -221,7 +230,11 @@ pub unsafe fn open_focus() {
 pub unsafe fn open() {
     let mut h = WIN.get();
     if h == 0 {
-        h = window("GlowDesk  ·  设置", 694, 472, Some(proc));
+        let mut work: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
+        let available = (work.bottom - work.top) * 96 / GetDpiForSystem() as i32;
+        EXTRA.set((available - 472 - 60).clamp(0, 96));
+        h = window("GlowDesk  ·  设置", 694, 472 + extra(), Some(proc));
         WIN.set(h);
     }
     if h != 0 {
@@ -252,13 +265,13 @@ unsafe fn paint(h: HWND) {
     let ink = 0x37281d;
     let muted = 0x706359;
     let blue = 0xc45918;
-    g.box_(0, 0, 697, 475, 0, 0xf9f7f5);
-    g.box_(0, 0, 176, 475, 0, 0xf3efeb);
-    g.box_(14, 419, 148, 1, 0, 0xe1dcd6);
+    g.box_(0, 0, 697, 475 + extra(), 0, 0xf9f7f5);
+    g.box_(0, 0, 176, 475 + extra(), 0, 0xf3efeb);
+    g.box_(14, 419 + extra(), 148, 1, 0, 0xe1dcd6);
     for (y, name) in [(12, "通用"), (112, "桌面格子"), (177, "灵动岛")] {
         g.text(19, y, 140, 20, 12, muted, false, name);
     }
-    for (i, y, symbol, color, label) in NAV {
+    for (i, y, symbol, color, label) in nav_rows() {
         if tab == i {
             g.box_(9, y, 158, 29, 7, 0xe9dfd6);
         }
@@ -389,7 +402,7 @@ unsafe fn music_page(g: &Canvas) {
         12,
         hint,
         false,
-        "播放时收起的岛显示当前句，其他常驻图标暂时隐藏。",
+        "收起时显示封面、听歌表情、当前歌词和动态音柱。",
     );
     g.text(
         215,
@@ -544,29 +557,61 @@ unsafe fn clock_click(x: i32, y: i32) {
         }
     }
 }
+// Paint and pointer handling share the same row positions at every work-area height.
+struct Appearance {
+    skin: i32,
+    board: i32,
+    shape: i32,
+    size: i32,
+    switches: i32,
+    row: i32,
+}
+impl Appearance {
+    fn new(space: i32) -> Self {
+        Self {
+            skin: 84 + space / 8,
+            board: 190 + space / 3,
+            shape: 281 + space / 2,
+            size: 342 + space * 2 / 3,
+            switches: 364 + space * 3 / 4,
+            row: 48 + space / 12,
+        }
+    }
+}
+fn appearance() -> Appearance {
+    Appearance::new(extra())
+}
 fn swatch(i: usize) -> (i32, i32) {
-    (296 + 89 * (i % 4) as i32, 81 + 38 * (i / 4) as i32)
+    (
+        296 + 89 * (i % 4) as i32,
+        appearance().skin + 36 * (i / 4) as i32,
+    )
 }
 unsafe fn color_page(g: &Canvas) {
+    let a = appearance();
     let b = theme::body();
     let ink = 0x302822;
     let gray = 0x625c56;
     let track = 0xefeae5;
     let label = |x, y, w, t: &str| g.text(x, y, w, 28, 14, ink, false, t);
-    let note = |y, t: &str| g.text(215, y, 443, 24, 12, gray, false, t);
-    g.text(204, 53, 400, 24, 13, gray, false, "皮肤与岛体外观");
-    g.box_(198, 77, 474, 217, 13, 0xffffff);
-    g.box_(215, 195, 440, 1, 0, track);
-    for (y, title) in [
-        (104, "灵动岛"),
-        (162, "桌面格子"),
-        (199, "岛体形状"),
-        (235, "大小"),
-    ] {
-        label(215, y, 78, title);
-    }
+    let note = |y, t: &str| g.text(215, y, 443, 22, 12, gray, false, t);
+    let start = a.skin - 10 - extra() / 24;
+    let end = a.board + 36 + a.skin - start;
+    g.text(204, start - 28, 400, 24, 13, gray, false, "皮肤");
+    g.box_(198, start, 474, end - start, 13, 0xffffff);
+    let body = a.shape - 10 - extra() / 24;
+    g.text(204, body - 28, 400, 24, 13, gray, false, "岛体外观与显示");
+    g.box_(198, body, 474, a.switches + 2 * a.row - body, 13, 0xffffff);
+    label(215, a.skin + 22, 78, "灵动岛");
+    label(215, a.board + 4, 78, "桌面格子");
+    label(215, a.shape + 4, 78, "岛体形状");
+    label(215, a.size - 14, 78, "大小");
+    // Both rows form one continuous skin selector.
+    g.box_(296, a.skin, 356, 72, 10, track);
     let segment = |y, count, index, names: &[&str]| {
-        g.box_(296, y, 89 * count, 36, 10, track);
+        if y >= a.board {
+            g.box_(296, y, 89 * count, 36, 10, track);
+        }
         for (i, name) in names.iter().enumerate() {
             let x = swatch(i).0;
             if i == index {
@@ -597,15 +642,15 @@ unsafe fn color_page(g: &Canvas) {
         );
     }
     segment(
-        158,
+        a.board,
         4,
         theme::selected(Board),
         &theme::BOARD.map(|p| p.name),
     );
-    segment(196, 2, usize::from(!b.notch), &["刘海", "胶囊"]);
+    segment(a.shape, 2, usize::from(!b.notch), &["刘海", "胶囊"]);
     g.text(
         489,
-        197,
+        a.shape,
         170,
         36,
         12,
@@ -617,16 +662,25 @@ unsafe fn color_page(g: &Canvas) {
             "悬浮在屏幕内侧"
         },
     );
-    g.box_(296, 245, 180, 8, 4, track);
+    g.box_(296, a.size - 4, 180, 8, 4, track);
     let knob = THUMB.get().unwrap_or(296 + (b.size - 80) * 3);
-    g.box_(knob - 10, 239, 20, 20, 10, gray);
-    g.box_(knob - 9, 240, 18, 18, 9, track);
-    g.box_(499, 234, 58, 30, 8, track);
-    g.text(499, 234, 58, 30, 13, ink, true, &format!("{}%", b.size));
-    g.box_(567, 234, 87, 30, 8, 0xf5f3f1);
+    g.box_(knob - 10, a.size - 10, 20, 20, 10, gray);
+    g.box_(knob - 9, a.size - 9, 18, 18, 9, track);
+    g.box_(499, a.size - 15, 58, 30, 8, track);
+    g.text(
+        499,
+        a.size - 15,
+        58,
+        30,
+        13,
+        ink,
+        true,
+        &format!("{}%", b.size),
+    );
+    g.box_(567, a.size - 15, 87, 30, 8, 0xf5f3f1);
     g.text(
         567,
-        234,
+        a.size - 15,
         87,
         30,
         13,
@@ -634,8 +688,14 @@ unsafe fn color_page(g: &Canvas) {
         true,
         "恢复默认",
     );
-    note(
-        266,
+    g.text(
+        296,
+        a.skin + 75 + extra() / 24,
+        360,
+        22,
+        12,
+        gray,
+        false,
         [
             "经典 · 纯黑底色，白色文字。",
             "奶油 · 暖白底色，深棕文字与橙色点缀。",
@@ -647,21 +707,23 @@ unsafe fn color_page(g: &Canvas) {
             "深海 · 蓝紫薄雾中，微光和气泡缓慢浮动。",
         ][skin],
     );
-    g.text(204, 299, 400, 27, 13, gray, false, "岛体显示");
-    g.box_(198, 327, 474, 132, 13, 0xffffff);
-    g.box_(215, 392, 440, 1, 0, track);
-    for (y, name, desc, on) in [
-        (333, "极简刘海", "收起时显示一条细线", b.minimal),
+    for (i, (name, desc, on)) in [
+        ("极简刘海", "收起时显示一条细线", b.minimal),
         (
-            399,
             "岛仔吉祥物",
             "收起时常驻，播放音乐时一起唱歌",
             settings::eyes(),
         ),
-    ] {
-        label(215, y, 330, name);
-        note(y + 25, desc);
-        switch(g, y + 26, on);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = a.switches + i as i32 * a.row;
+        let cy = y + a.row / 2;
+        g.box_(215, y, 440, 1, 0, track);
+        label(215, cy - 24, 330, name);
+        note(cy, desc);
+        switch(g, cy, on);
     }
 }
 unsafe fn slider(x: i32, save: bool) {
@@ -673,25 +735,24 @@ unsafe fn slider(x: i32, save: bool) {
 }
 unsafe fn color_click(x: i32, y: i32) {
     let mut b = theme::body();
-    match y {
-        81..=116 | 119..=154 if (296..652).contains(&x) => {
-            theme::select(Island, (((y - 81) / 38) * 4 + (x - 296) / 89) as usize)
-        }
-        158..=193 if (296..652).contains(&x) => theme::select(Board, ((x - 296) / 89) as usize),
-        196..=231 if (296..474).contains(&x) => {
-            b.notch = x < 385;
-            theme::apply(b, true);
-        }
-        233..=263 if (567..654).contains(&x) => {
-            b.size = 100;
-            theme::apply(b, true);
-        }
-        327..=391 if (198..672).contains(&x) => {
+    let a = appearance();
+    if (a.skin..a.skin + 72).contains(&y) && (296..652).contains(&x) {
+        theme::select(Island, (((y - a.skin) / 36) * 4 + (x - 296) / 89) as usize)
+    } else if (a.board..a.board + 36).contains(&y) && (296..652).contains(&x) {
+        theme::select(Board, ((x - 296) / 89) as usize)
+    } else if (a.shape..a.shape + 36).contains(&y) && (296..474).contains(&x) {
+        b.notch = x < 385;
+        theme::apply(b, true);
+    } else if (a.size - 16..a.size + 16).contains(&y) && (567..654).contains(&x) {
+        b.size = 100;
+        theme::apply(b, true);
+    } else if (198..672).contains(&x) && (a.switches..a.switches + 2 * a.row).contains(&y) {
+        if y < a.switches + a.row {
             b.minimal = !b.minimal;
-            theme::apply(b, true);
+            theme::apply(b, true)
+        } else {
+            settings::action(512)
         }
-        393..=458 if (198..672).contains(&x) => settings::action(512),
-        _ => {}
     }
 }
 unsafe fn position_page(g: &Canvas) {
@@ -839,7 +900,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             let dpi = GetDpiForWindow(h) as i32;
             let x = l as i16 as i32 * 96 / dpi;
             let y = (l >> 16) as i16 as i32 * 96 / dpi;
-            if msg == WM_LBUTTONDOWN && (284..489).contains(&x) && (232..264).contains(&y) {
+            if msg == WM_LBUTTONDOWN
+                && (284..489).contains(&x)
+                && (appearance().size - 17..appearance().size + 17).contains(&y)
+            {
                 SLIDE.set(true);
                 SetCapture(h);
             }
@@ -903,7 +967,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 }
                 island::resident::motion(h, x);
                 pages::motion(h, y);
-                if pages::finish(h, (176..694).contains(&x) && (65..469).contains(&y)) {
+                if pages::finish(
+                    h,
+                    (176..694).contains(&x) && (65..469 + extra()).contains(&y),
+                ) {
                     return 0;
                 }
             }
@@ -1064,15 +1131,15 @@ pub unsafe fn test() {
     assert_ne!(WIN.get(), 0);
     assert_eq!(navigation(45, 20), None);
     assert_eq!(navigation(45, 419), None);
-    assert_eq!(navigation(45, 444), Some(9));
-    for (i, top, ..) in NAV {
+    assert_eq!(navigation(45, 444 + extra()), Some(9));
+    for (i, top, ..) in nav_rows() {
         assert_eq!(
             row_layout(i).count(),
             if i == 4 { 0 } else { rows(i).len() }
         );
         for ((id, ..), y, height) in row_layout(i) {
             assert_eq!(row_hit(i, 613, y + height / 2), Some(id));
-            assert!(y + height <= 472);
+            assert!(y + height <= 472 + extra());
         }
         assert_eq!(navigation(45, top + 14), Some(i));
         TAB.set(i);
@@ -1108,7 +1175,7 @@ pub unsafe fn test() {
         color_click(x + 50, y + 20);
         assert_eq!(theme::selected(Island), i);
         assert_eq!(theme::selected(Board), previous);
-        color_click(swatch(3 - i % 4).0 + 50, 175);
+        color_click(swatch(3 - i % 4).0 + 50, appearance().board + 18);
         assert_eq!(theme::selected(Board), 3 - i % 4);
         assert_eq!(theme::selected(Island), i);
         InvalidateRect(WIN.get(), null(), 0);
@@ -1117,23 +1184,23 @@ pub unsafe fn test() {
     }
     theme::select(Island, 0);
     theme::select(Board, 0);
-    color_click(310, 210);
+    color_click(310, appearance().shape + 18);
     assert!(theme::body().notch);
     slider(476, true);
     assert_eq!(theme::body().size, 140);
-    color_click(628, 355);
+    color_click(628, appearance().switches + 24);
     assert!(theme::body().minimal);
     let mut line = zeroed();
     GetClientRect(settings::ROOT.get(), &mut line);
     assert!(line.right.min(line.bottom) < line.right.max(line.bottom) / 10);
-    color_click(628, 355);
-    color_click(425, 210);
-    color_click(601, 243);
+    color_click(628, appearance().switches + 24);
+    color_click(425, appearance().shape + 18);
+    color_click(601, appearance().size);
     assert_eq!(theme::body().size, 100);
     assert!(!theme::body().notch);
-    color_click(628, 420);
+    color_click(628, appearance().switches + appearance().row + 24);
     assert!(!settings::eyes());
-    color_click(628, 420);
+    color_click(628, appearance().switches + appearance().row + 24);
     TAB.set(5);
     let start = placement::current();
     let point = |x: i32| {
@@ -1188,4 +1255,16 @@ pub unsafe fn test() {
 use windows_sys::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 pub fn editing() -> bool {
     EDIT.get() != 0
+}
+
+#[test]
+fn appearance_spacing() {
+    for space in 0..=96 {
+        let a = Appearance::new(space);
+        assert!(a.skin + 75 + space / 24 + 22 <= a.board);
+        assert!(a.board + 36 + 10 + space / 24 <= a.shape - 10 - space / 24 - 28);
+        assert!(a.shape + 36 + 8 <= a.size - 16);
+        assert!(a.size + 16 < a.switches);
+        assert!(a.switches + 2 * a.row <= 472 + space - 12);
+    }
 }

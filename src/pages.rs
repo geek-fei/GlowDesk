@@ -167,8 +167,12 @@ fn reordered(mut order: Order, drag: Drag) -> Order {
     }
     order
 }
-const TOP: i32 = 321;
-const POWER_TOP: i32 = 239;
+fn top() -> i32 {
+    321 + panel::extra() * 3 / 4
+}
+fn power_top() -> i32 {
+    239 + panel::extra() * 3 / 8
+}
 const ROW: i32 = 74;
 pub unsafe fn paint(g: &island::Canvas) {
     let drag = DRAG.get();
@@ -177,7 +181,7 @@ pub unsafe fn paint(g: &island::Canvas) {
     island::resident::panel(g);
     g.text(
         202,
-        291,
+        291 + panel::extra() / 2,
         460,
         29,
         12,
@@ -196,7 +200,7 @@ pub unsafe fn paint(g: &island::Canvas) {
         let y = if moving {
             drag.unwrap().y
         } else {
-            TOP + i as i32 * ROW
+            top() + i as i32 * ROW
         };
         let color = if p.enabled() { 0xe36c31 } else { 0xa5978c };
         g.box_(
@@ -240,27 +244,27 @@ pub unsafe fn paint(g: &island::Canvas) {
     }
 }
 pub fn power_hit(x: i32, y: i32) -> bool {
-    (198..672).contains(&x) && (POWER_TOP..POWER_TOP + 50).contains(&y)
+    (198..672).contains(&x) && (power_top()..power_top() + 50 + panel::extra() / 8).contains(&y)
 }
 pub fn settings_at(x: i32, y: i32) -> Option<usize> {
-    if !(528..598).contains(&x) || y < TOP || !(10..55).contains(&((y - TOP) % ROW)) {
+    if !(528..598).contains(&x) || y < top() || !(10..55).contains(&((y - top()) % ROW)) {
         return None;
     }
     ORDER
         .get()
-        .get(((y - TOP) / ROW) as usize)
+        .get(((y - top()) / ROW) as usize)
         .map(|p| match p {
             Music => 7,
             Focus => 2,
         })
 }
 fn action_at(x: i32, y: i32) -> Option<Page> {
-    if y < TOP {
+    if y < top() {
         return None;
     }
-    let p = *ORDER.get().get(((y - TOP) / ROW) as usize)?;
+    let p = *ORDER.get().get(((y - top()) / ROW) as usize)?;
     let left = 600;
-    ((left..664).contains(&x) && (10..55).contains(&((y - TOP) % ROW))).then_some(p)
+    ((left..664).contains(&x) && (10..55).contains(&((y - top()) % ROW))).then_some(p)
 }
 pub unsafe fn release_action(h: HWND, x: i32, y: i32) -> bool {
     let Some(page) = PRESSED.take() else {
@@ -293,27 +297,27 @@ pub unsafe fn press(h: HWND, x: i32, y: i32) {
         return;
     }
     if !(198..672).contains(&x)
-        || !(TOP..TOP + DEFAULT.len() as i32 * ROW).contains(&y)
-        || (y - TOP) % ROW >= 65
+        || !(top()..top() + DEFAULT.len() as i32 * ROW).contains(&y)
+        || (y - top()) % ROW >= 65
     {
         return;
     }
-    let from = ((y - TOP) / ROW) as usize;
+    let from = ((y - top()) / ROW) as usize;
     SetCapture(h);
     if GetCapture() == h {
         DRAG.set(Some(Drag {
             from,
             to: from,
-            offset: (y - TOP) % ROW,
-            y: TOP + from as i32 * ROW,
+            offset: (y - top()) % ROW,
+            y: top() + from as i32 * ROW,
         }));
         InvalidateRect(h, null(), 0);
     }
 }
 pub unsafe fn motion(h: HWND, y: i32) {
     if let Some(mut drag) = DRAG.get() {
-        drag.y = (y - drag.offset).clamp(TOP, TOP + (DEFAULT.len() as i32 - 1) * ROW);
-        drag.to = ((drag.y - TOP + ROW / 2) / ROW) as usize;
+        drag.y = (y - drag.offset).clamp(top(), top() + (DEFAULT.len() as i32 - 1) * ROW);
+        drag.to = ((drag.y - top() + ROW / 2) / ROW) as usize;
         if DRAG.get().unwrap().y != drag.y {
             DRAG.set(Some(drag));
             InvalidateRect(h, null(), 0);
@@ -393,7 +397,7 @@ pub unsafe fn smoke_reorder(h: HWND) {
     assert!(settings::smoke());
     let point = |i: i32| {
         let scale = |n: i32| (n * GetDpiForWindow(h) as i32 / 96) as isize;
-        (scale(TOP + ROW * i + 30) << 16) | scale(280)
+        (scale(top() + ROW * i + 30) << 16) | scale(280)
     };
     let drag = |from, to, cancel| {
         SendMessageW(h, WM_LBUTTONDOWN, 1, point(from));
@@ -406,7 +410,7 @@ pub unsafe fn smoke_reorder(h: HWND) {
     };
     let scale = |n: i32| (n * GetDpiForWindow(h) as i32 / 96) as isize;
     island::resident::smoke(h);
-    let toggle = (scale(POWER_TOP + 32) << 16) | scale(638);
+    let toggle = (scale(power_top() + 32) << 16) | scale(638);
     assert!(settings::show_power());
     for expected in [false, true] {
         SendMessageW(h, WM_LBUTTONDOWN, 1, toggle);
@@ -418,10 +422,10 @@ pub unsafe fn smoke_reorder(h: HWND) {
     assert_eq!(ORDER.get(), DEFAULT);
     drag(0, 1, false);
     assert_eq!(ORDER.get(), [Focus, Music]);
-    assert_eq!(settings_at(555, TOP + 32), Some(2));
-    assert_eq!(settings_at(555, TOP + ROW + 32), Some(7));
+    assert_eq!(settings_at(555, top() + 32), Some(2));
+    assert_eq!(settings_at(555, top() + ROW + 32), Some(7));
     for (index, p) in ORDER.get().iter().enumerate() {
-        let y = TOP + ROW * index as i32 + 32;
+        let y = top() + ROW * index as i32 + 32;
         let before = p.enabled();
         for expected in [!before, before] {
             press(h, 628, y);

@@ -153,7 +153,9 @@ pub unsafe fn click(h: HWND, x: i32, y: i32) {
     let mut v = LAYOUT.get();
     if (576..657).contains(&x) && (69..98).contains(&y) {
         v.order = DEFAULT;
-    } else if (198..672).contains(&x) && (189..239).contains(&y) {
+    } else if (198..672).contains(&x)
+        && (189 + panel::extra() / 4..239 + panel::extra() * 3 / 8).contains(&y)
+    {
         v.time = !v.time;
     } else {
         return;
@@ -179,14 +181,15 @@ pub(super) unsafe fn battery() -> Option<Power> {
     })
 }
 pub unsafe fn panel(g: &Canvas) {
+    let pad = panel::extra() / 8;
     let ink = 0x37281d;
     let gray = 0x706359;
     g.text(202, 43, 460, 24, 12, gray, false, "岛上显示");
-    g.box_(198, 69, 474, 221, 12, 0xffffff);
+    g.box_(198, 69, 474, 221 + panel::extra() / 2, 12, 0xffffff);
     g.text(215, 70, 260, 28, 13, ink, false, "常驻顺序");
     g.box_(578, 74, 77, 21, 8, 0xefeae6);
     g.text(578, 74, 77, 21, 12, ink, true, "恢复默认");
-    g.box_(215, 100, 440, 62, 10, 0x201914);
+    g.box_(215, 100, 440, 62 + pad, 10, 0x201914);
     g.box_(223, 110, 424, 32, 16, 0xf1efed);
     let layout = preview();
     let power = battery();
@@ -263,10 +266,19 @@ pub unsafe fn panel(g: &Canvas) {
             Focus => g.text(left, 110, SLOT, 32, 12, color, true, &focus::compact_time()),
         }
     }
-    g.text(215, 142, 440, 19, 11, 0xccc2b9, true, "按住组件左右拖动");
     g.text(
         215,
-        163,
+        142 + pad / 2,
+        440,
+        19,
+        11,
+        0xccc2b9,
+        true,
+        "按住组件左右拖动",
+    );
+    g.text(
+        215,
+        163 + pad,
         440,
         26,
         12,
@@ -275,18 +287,23 @@ pub unsafe fn panel(g: &Canvas) {
         "灰色组件暂未显示，位置会保留。按 Esc 取消拖动。",
     );
     for (y, label, note, on) in [
-        (189, "时间", "关闭后仍可在展开顶栏查看", layout.time),
         (
-            239,
+            189 + panel::extra() / 4,
+            "时间",
+            "关闭后仍可在展开顶栏查看",
+            layout.time,
+        ),
+        (
+            239 + panel::extra() * 3 / 8,
             "电脑电量",
             "显示电池电量，接通电源时显示闪电，无电池时隐藏",
             settings::show_power(),
         ),
     ] {
         g.box_(215, y, 440, 1, 0, 0xf0ece8);
-        g.text(215, y + 4, 360, 22, 13, ink, false, label);
-        g.text(215, y + 24, 385, 22, 12, gray, false, note);
-        panel::switch(g, y + 25, on);
+        g.text(215, y + 4 + pad / 2, 360, 22, 13, ink, false, label);
+        g.text(215, y + 24 + pad / 2, 385, 22, 12, gray, false, note);
+        panel::switch(g, y + 25 + pad / 2, on);
     }
 }
 #[test]
@@ -563,11 +580,11 @@ pub unsafe fn smoke(h: HWND) {
         SendMessageW(h, WM_LBUTTONUP, 0, pt(610, 126));
         assert_eq!(LAYOUT.get().order == DEFAULT, cancel);
     }
-    tap(pt(638, 214));
+    tap(pt(638, 214 + panel::extra() / 4));
     assert!(!LAYOUT.get().time);
     tap(pt(614, 85));
     assert_eq!(LAYOUT.get().order, DEFAULT);
     assert!(!LAYOUT.get().time);
-    tap(pt(638, 214));
+    tap(pt(638, 214 + panel::extra() / 4));
     assert!(LAYOUT.get().time);
 }

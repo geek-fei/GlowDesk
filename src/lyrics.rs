@@ -41,8 +41,7 @@ pub fn init() {
             .and_then(|s| s.trim().parse::<u8>().ok())
             .filter(|v| *v < 16)
         {
-            // In older versions the expanded switch disabled both displays.
-            OPTIONS.set(if v & 2 == 0 { v & !4 } else { v });
+            OPTIONS.set(v);
         }
     }
 }
@@ -341,6 +340,7 @@ fn lookup(song: &Song) -> Lines {
     online(song).unwrap_or_default()
 }
 pub unsafe fn sync(h: HWND) {
+    island::sync_strip(h);
     let track = media::current().filter(|t| {
         settings::music()
             && (enabled(121) || enabled(122))
@@ -469,7 +469,7 @@ fn phrase(text: &str, elapsed: i64, duration: i64, limit: usize) -> &str {
     let mut starts = vec![0];
     let mut used = 0;
     for (i, ch) in text.char_indices() {
-        let width = if ch.is_ascii_lowercase() || ch.is_ascii_whitespace() {
+        let width = if limit > 80 && (ch.is_ascii_lowercase() || ch.is_ascii_whitespace()) {
             6
         } else {
             10
@@ -499,6 +499,19 @@ pub fn neighbours(t: &media::Track) -> (String, String, i32) {
     })
 }
 pub fn line(t: &media::Track, compact: bool) -> Option<String> {
+    line_with_limit(t, compact, if compact { 136 } else { 180 })
+}
+pub fn compact_line(t: &media::Track, vertical: bool, eyes: bool) -> Option<String> {
+    // Vertical rendering uses one cell per non-space character, including Latin text.
+    let limit = match (vertical, eyes) {
+        (true, true) => 60,
+        (true, false) => 80,
+        (false, true) => 180,
+        (false, false) => 210,
+    };
+    line_with_limit(t, true, limit)
+}
+fn line_with_limit(t: &media::Track, compact: bool, limit: usize) -> Option<String> {
     if !enabled(if compact { 122 } else { 121 }) {
         return None;
     }
@@ -512,7 +525,7 @@ pub fn line(t: &media::Track, compact: bool) -> Option<String> {
         let i = index(&s.lines, now).checked_sub(1)?;
         let (start, text) = &s.lines[i];
         let duration = s.lines.get(i + 1).map_or(5500, |n| n.0 - start);
-        let part = phrase(text, now - start, duration, if compact { 136 } else { 180 });
+        let part = phrase(text, now - start, duration, limit);
         (!part.is_empty()).then(|| part.to_owned())
     })
 }
@@ -626,4 +639,13 @@ fn match_providers() {
         candidate(&s, rows.as_array().unwrap(), true).as_deref(),
         Some("abc123")
     );
+}
+
+#[test]
+fn compact_pages() {
+    let text = "一二三四五六七八九十";
+    assert_eq!(phrase(text, 0, 4000, 60), "一二三四五六");
+    assert_eq!(phrase(text, 2200, 4000, 60), "七八九十");
+    assert_eq!(phrase("abcdefghijkl", 2300, 4000, 60), "ghijkl");
+    assert_eq!(phrase(text, 2200, 4000, 180), text);
 }
