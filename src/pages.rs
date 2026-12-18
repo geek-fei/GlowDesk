@@ -43,6 +43,7 @@ struct Drag {
 thread_local! {
     static ORDER:Cell<Order>=const{Cell::new(DEFAULT)};
     static SELECTED:Cell<Option<Page>>=const{Cell::new(None)};
+    static PRESSED:Cell<Option<Page>>=const{Cell::new(None)};
     static DRAG:Cell<Option<Drag>>=const{Cell::new(None)};
 }
 fn path() -> Option<PathBuf> {
@@ -109,10 +110,14 @@ pub unsafe fn nav(g: &island::Canvas, x: i32, y: i32, page: Page) {
     if items.len() < 2 {
         return;
     }
-    let colors = theme::current();
+    let colors = if page == Music {
+        island::music::palette()
+    } else {
+        theme::current()
+    };
     for d in [-1, 1] {
-        let cx = x + WIDTH / 2 + d * (WIDTH / 2 - 17);
-        let cy = y + 49;
+        let cx = x + WIDTH / 2 + d * (WIDTH / 2 - 21);
+        let cy = y + 34;
         g.box_(cx - 11, cy - 11, 22, 22, 11, colors.hover);
         let pen = CreatePen(PS_SOLID, g.s(2), colors.text);
         let old = SelectObject(g.dc, pen);
@@ -127,7 +132,7 @@ pub unsafe fn nav(g: &island::Canvas, x: i32, y: i32, page: Page) {
         let width = if item == page { 14 } else { 5 };
         g.box_(
             left,
-            y + 106,
+            y + 96,
             width,
             5,
             3,
@@ -141,7 +146,7 @@ pub unsafe fn nav(g: &island::Canvas, x: i32, y: i32, page: Page) {
     }
 }
 pub unsafe fn nav_click(h: HWND, x: i32, y: i32) -> bool {
-    if !(31..68).contains(&y) || active().len() < 2 {
+    if !(17..53).contains(&y) || active().len() < 2 {
         return false;
     }
     if x < 34 {
@@ -176,7 +181,7 @@ pub unsafe fn paint(g: &island::Canvas) {
         13,
         0x61544b,
         false,
-        "上下拖动卡片调整顺序。灵动岛展开后，点击左右箭头或滚动翻页。",
+        "拖动卡片调整翻页顺序，使用右侧按钮管理各页。",
     );
     // Draw the dragged card last, above its neighbours, preserving the grab point.
     let mut indices = [0, 1, 2];
@@ -220,27 +225,28 @@ pub unsafe fn paint(g: &island::Canvas) {
         g.text(244, y, 40, 65, 16, color, true, &number);
         g.text(297, y + 7, 206, 26, 15, 0x37281d, false, p.label());
         let desc = match p {
-            Music => "在「岛体设置」中开关",
-            Focus => "开始专注后自动加入",
-            Memory => "在「时钟与专注」中开关",
+            Music => "显示播放控制和同步歌词",
+            Focus => "计时期间显示专注页，时长 25 分钟",
+            Memory => "显示系统内存使用情况",
         };
-        g.text(297, y + 32, 250, 24, 12, 0x61544b, false, desc);
-        g.text(
-            557,
-            y,
-            98,
-            65,
-            13,
-            color,
-            true,
-            if moving {
-                "松开保存"
-            } else if p.enabled() {
-                "已加入"
-            } else {
-                "未启用"
-            },
-        );
+        g.text(297, y + 32, 260, 24, 12, 0x61544b, false, desc);
+        if moving {
+            g.text(557, y, 98, 65, 13, color, true, "松开保存");
+        } else if p == Focus {
+            g.box_(575, y + 17, 80, 31, 9, 0xf8efe6);
+            g.text(
+                575,
+                y + 17,
+                80,
+                31,
+                13,
+                0xc45918,
+                true,
+                if p.enabled() { "停止" } else { "开始" },
+            );
+        } else {
+            panel::switch(g, 611, y + 21, p.enabled());
+        }
     }
     g.text(
         204,
@@ -253,7 +259,42 @@ pub unsafe fn paint(g: &island::Canvas) {
         "日期和时间固定在顶栏。未启用的页面保留排序。按 Esc 取消拖动。",
     );
 }
+fn action_at(x: i32, y: i32) -> Option<Page> {
+    if y < TOP {
+        return None;
+    }
+    let p = *ORDER.get().get(((y - TOP) / ROW) as usize)?;
+    let left = if p == Focus { 570 } else { 600 };
+    ((left..664).contains(&x) && (10..55).contains(&((y - TOP) % ROW))).then_some(p)
+}
+pub unsafe fn release_action(h: HWND, x: i32, y: i32) -> bool {
+    let Some(page) = PRESSED.take() else {
+        return false;
+    };
+    if GetCapture() == h {
+        ReleaseCapture();
+    }
+    if action_at(x, y) == Some(page) {
+        settings::action(match page {
+            Music => 1024,
+            Memory => 4,
+            Focus => 23,
+        });
+        InvalidateRect(h, null(), 0);
+    }
+    true
+}
 pub unsafe fn press(h: HWND, x: i32, y: i32) {
+    if let Some(p) = action_at(x, y) {
+        SetCapture(h);
+        if GetCapture() == h {
+            PRESSED.set(Some(p));
+        }
+        return;
+    }
+    if x >= 565 {
+        return;
+    }
     if !(198..672).contains(&x)
         || !(TOP..TOP + DEFAULT.len() as i32 * ROW).contains(&y)
         || (y - TOP) % ROW >= 65
@@ -284,6 +325,12 @@ pub unsafe fn motion(h: HWND, y: i32) {
     }
 }
 pub unsafe fn finish(h: HWND, commit: bool) -> bool {
+    if PRESSED.take().is_some() {
+        if GetCapture() == h {
+            ReleaseCapture();
+        }
+        return true;
+    }
     let Some(drag) = DRAG.take() else {
         return false;
     };
@@ -360,6 +407,17 @@ pub unsafe fn smoke_reorder(h: HWND) {
     drag(0, 2, true);
     assert_eq!(ORDER.get(), DEFAULT);
     drag(0, 2, false);
+    assert_eq!(ORDER.get(), [Focus, Memory, Music]);
+    for (index, p) in ORDER.get().iter().enumerate() {
+        let y = TOP + ROW * index as i32 + 32;
+        let before = p.enabled();
+        for expected in [!before, before] {
+            press(h, 628, y);
+            assert!(DRAG.get().is_none());
+            assert!(release_action(h, 628, y));
+            assert_eq!(p.enabled(), expected);
+        }
+    }
     assert_eq!(ORDER.get(), [Focus, Memory, Music]);
     settings::action(4);
     assert_eq!(active(), [Memory, Music]);

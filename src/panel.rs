@@ -11,39 +11,24 @@ thread_local! {
  static INDEX:Cell<usize>=const{Cell::new(0)};
  static TAB:Cell<usize>=const{Cell::new(0)};
 }
-const TABS: [&str; 11] = [
-    "启动设置",
-    "格子管理",
-    "岛体设置",
-    "时钟与专注",
-    "眼睛表情",
-    "灵动岛位置",
-    "外观",
-    "音乐",
-    "页面排序",
-    "关于",
-    "格子显示",
-];
-// Shared by painting and hit testing. Page identifiers stay stable across groups.
-const NAV: [(usize, i32, char, u32); 11] = [
-    (0, 34, '\u{e713}', 0xc36a32),
-    (6, 65, '\u{e790}', 0x217ad3),
-    (1, 123, '\u{e80a}', 0xb47613),
-    (10, 154, '\u{e7f4}', 0x967d12),
-    (2, 212, '\u{e9d9}', 0xce5c76),
-    (5, 243, '\u{e707}', 0xb87226),
-    (3, 274, '\u{e823}', 0x3970d6),
-    (4, 305, '\u{e899}', 0x7652d6),
-    (7, 336, '\u{e8d6}', 0xa845bb),
-    (8, 367, '\u{e8cb}', 0xa37428),
-    (9, 430, '\u{e946}', 0x806b5f),
+// The same rows define navigation order, labels and hit boxes.
+const NAV: [(usize, i32, char, u32, &str); 9] = [
+    (0, 36, '\u{e713}', 0xc36a32, "启动与显示"),
+    (6, 71, '\u{e790}', 0x217ad3, "外观"),
+    (1, 136, '\u{e80a}', 0xb47613, "格子管理"),
+    (5, 201, '\u{e707}', 0xb87226, "位置"),
+    (8, 236, '\u{e8cb}', 0xa37428, "页面管理"),
+    (3, 271, '\u{e823}', 0x3970d6, "时间与日期"),
+    (4, 306, '\u{e899}', 0x7652d6, "眼睛表情"),
+    (7, 341, '\u{e8d6}', 0xa845bb, "音乐"),
+    (9, 430, '\u{e946}', 0x806b5f, "关于"),
 ];
 fn navigation(x: i32, y: i32) -> Option<usize> {
     if !(9..167).contains(&x) {
         return None;
     }
     NAV.iter()
-        .find(|(_, top, _, _)| (*top..*top + 29).contains(&y))
+        .find(|(_, top, ..)| (*top..*top + 29).contains(&y))
         .map(|v| v.0)
 }
 unsafe fn menu_icon(g: &Canvas, y: i32, symbol: char, color: u32) {
@@ -86,32 +71,23 @@ unsafe fn menu_icon(g: &Canvas, y: i32, symbol: char, color: u32) {
 type Row = (u16, &'static str, &'static str);
 fn rows(page: usize) -> &'static [Row] {
     match page {
-        0 => &[(21, "登录时自动启动", "跟随当前 Windows 用户登录启动")],
-        10 => &[
-            (8, "启动时显示桌面格子", "关闭后仍可从托盘恢复"),
-            (20, "显示全部格子", "将所有手动创建的格子调到前面"),
-            (25, "隐藏全部格子", "收纳的文件仍在格子中"),
+        0 => &[
+            (21, "登录时自动启动", "登录 Windows 后自动启动 GlowDesk"),
+            (8, "启动时显示桌面格子", "关闭后仍可从托盘显示格子"),
+            (1, "显示灵动岛", "关闭后可从托盘打开设置恢复"),
+            (256, "悬停展开卡片", "鼠标移入灵动岛时展开，移出时收起"),
         ],
         1 => &[
-            (28, "添加新格子", "创建一个空的图标格子"),
+            (28, "添加新格子", "创建一个空的桌面格子"),
+            (20, "显示全部格子", "将所有格子调到前面"),
+            (25, "隐藏全部格子", "仅本次隐藏，保留收纳的文件"),
             (
                 32,
                 "对齐辅助线",
-                "移动或缩放时对齐边缘，格子间距 12 个逻辑像素",
+                "移动和缩放时吸附，格子间距为 12 个逻辑像素",
             ),
-            (26, "重置格子布局", "重新排列位置和尺寸，保留名称与内容"),
-            (31, "全部还原到桌面", "卸载前将所有收纳的文件移回桌面"),
-        ],
-        2 => &[
-            (1, "显示灵动岛", "关闭后可从托盘设置恢复"),
-            (1024, "灵动岛音乐", "读取 Windows 媒体会话并显示播放控制"),
-            (256, "悬停展开卡片", "展开后顶栏显示月日、星期和时间"),
-            (110, "灵动岛位置", "选择上、下、左、右边缘，沿边拖动微调"),
-            (22, "恢复居中", "将灵动岛放到所选边缘的中间"),
-        ],
-        3 => &[
-            (4, "显示系统内存", "在翻页列表中加入系统内存页"),
-            (23, "专注计时", "点击开始 25 分钟专注，再次点击结束"),
+            (26, "重置格子布局", "重新排列未锁定的格子，保留名称与内容"),
+            (31, "全部还原到桌面", "将所有格子收纳的文件移回桌面"),
         ],
         4 => &[
             (100, "自动切换", "悬停眨眼、听歌律动、专注凝视、空闲打盹"),
@@ -120,14 +96,72 @@ fn rows(page: usize) -> &'static [Row] {
             (103, "心动", "两颗轻轻跳动的爱心"),
             (104, "困困", "闭眼休息，随呼吸轻轻起伏"),
         ],
-        _ => &[
+        9 => &[
             (29, "检测更新", "连接 GitHub 检查公开发布的版本"),
             (30, "项目主页", "在浏览器中查看使用说明及源码"),
         ],
+        _ => &[],
     }
 }
-fn toggle(id: u16) -> bool {
-    matches!(id, 1 | 2 | 4 | 8 | 21 | 32 | 256 | 512 | 1024)
+pub(super) unsafe fn switch(g: &Canvas, x: i32, y: i32, on: bool) {
+    g.box_(x, y, 40, 23, 12, if on { 0x55ba2c } else { 0xd6d0ca });
+    g.box_(x + if on { 20 } else { 3 }, y + 3, 17, 17, 9, 0xffffff);
+}
+// Section, y, number of rows, height. Shared geometry prevents clicks in gaps.
+type Section = (&'static str, i32, usize, i32);
+fn sections(tab: usize) -> &'static [Section] {
+    match tab {
+        0 => &[("启动", 92, 2, 70), ("灵动岛", 282, 2, 70)],
+        1 => &[("格子与显示", 84, 3, 55), ("布局与文件", 291, 3, 55)],
+        9 => &[("", 76, 2, 72)],
+        _ => &[],
+    }
+}
+fn row_layout(tab: usize) -> impl Iterator<Item = (Row, i32, i32)> {
+    rows(tab)
+        .iter()
+        .copied()
+        .zip(sections(tab).iter().flat_map(|&(_, top, count, height)| {
+            (0..count).map(move |i| (top + i as i32 * height, height))
+        }))
+        .map(|(row, (y, h))| (row, y, h))
+}
+fn row_hit(tab: usize, x: i32, y: i32) -> Option<u16> {
+    if !(198..672).contains(&x) {
+        return None;
+    }
+    row_layout(tab)
+        .find(|(_, top, h)| (*top..*top + *h).contains(&y))
+        .map(|((id, ..), ..)| id)
+}
+unsafe fn grouped_page(g: &Canvas, tab: usize) {
+    for &(name, top, count, height) in sections(tab) {
+        g.text(202, top - 29, 420, 25, 13, 0x61544b, false, name);
+        g.box_(198, top, 474, count as i32 * height, 12, 0xffffff);
+        for i in 1..count as i32 {
+            g.box_(215, top + i * height, 440, 1, 0, 0xf0ece8);
+        }
+    }
+    for ((id, title, desc), top, height) in row_layout(tab) {
+        let cy = top + height / 2;
+        g.text(215, cy - 23, 345, 25, 15, 0x37281d, false, title);
+        g.text(215, cy + 1, 345, 23, 12, 0x61544b, false, desc);
+        let action = match id {
+            20 => "显示",
+            25 => "隐藏",
+            26 => "重置",
+            28 => "添加",
+            29 => "检测",
+            30 => "打开",
+            31 => "全部还原",
+            _ => {
+                switch(g, 611, cy - 11, settings::checked(id));
+                continue;
+            }
+        };
+        g.box_(575, cy - 15, 80, 30, 9, 0xf8efe6);
+        g.text(575, cy - 15, 80, 30, 13, 0xc45918, true, action);
+    }
 }
 unsafe fn window(title: &str, w: i32, b: i32, proc: WNDPROC) -> HWND {
     let class = wide(title);
@@ -181,6 +215,12 @@ pub unsafe fn open() {
 pub unsafe fn active() -> bool {
     WIN.get() != 0 && GetForegroundWindow() == WIN.get()
 }
+pub unsafe fn refresh_pages() {
+    let h = WIN.get();
+    if h != 0 && TAB.get() == 8 {
+        InvalidateRect(h, null(), 0);
+    }
+}
 pub unsafe fn refresh_position() {
     let h = WIN.get();
     if h != 0 && TAB.get() == 5 {
@@ -196,15 +236,15 @@ unsafe fn paint(h: HWND) {
     g.box_(0, 0, 697, 475, 0, 0xf9f7f5);
     g.box_(0, 0, 176, 475, 0, 0xf3efeb);
     g.box_(14, 419, 148, 1, 0, 0xe1dcd6);
-    for (y, name) in [(12, "通用"), (101, "桌面格子"), (190, "灵动岛")] {
+    for (y, name) in [(12, "通用"), (112, "桌面格子"), (177, "灵动岛")] {
         g.text(19, y, 140, 20, 12, muted, false, name);
     }
-    for (i, y, symbol, color) in NAV {
+    for (i, y, symbol, color, label) in NAV {
         if tab == i {
             g.box_(9, y, 158, 29, 7, 0xe9dfd6);
         }
         menu_icon(&g, y, symbol, color);
-        let label = TABS[i];
+
         g.text(
             51,
             y,
@@ -228,10 +268,16 @@ unsafe fn paint(h: HWND) {
             &format!("浮光桌面  v{VERSION}"),
         );
     }
+    if let Some(item) = NAV.iter().find(|v| v.0 == tab) {
+        g.text(204, 10, 470, 44, 23, ink, false, item.4);
+    }
     if tab == 3 {
         clock_page(&g);
-    } else {
-        g.text(204, 14, 470, 50, 23, ink, false, TABS[tab]);
+        return;
+    }
+    if !sections(tab).is_empty() {
+        grouped_page(&g, tab);
+        return;
     }
     if tab == 7 {
         music_page(&g);
@@ -250,56 +296,32 @@ unsafe fn paint(h: HWND) {
         return;
     }
     for (j, &(id, title, desc)) in rows(tab).iter().enumerate() {
-        let y = rows_top(tab) + 76 * j as i32;
+        let y = 76 + 76 * j as i32;
         g.box_(198, y, 474, 68, 12, 0xffffff);
         g.text(216, y + 6, 336, 27, 15, ink, false, title);
         g.text(216, y + 33, 350, 25, 13, muted, false, desc);
-        if tab == 4 {
-            let selected = settings::eyes() && settings::expression() == id - 100;
-            g.box_(495, y + 17, 58, 34, 17, theme::current().surface);
-            island::preview_eyes(&g, 501, y + 17, id - 100);
-            g.box_(
-                581,
-                y + 17,
-                74,
-                34,
-                9,
-                if selected { blue } else { 0xf8efe6 },
-            );
-            g.text(
-                581,
-                y + 17,
-                74,
-                34,
-                14,
-                if selected { 0xffffff } else { blue },
-                true,
-                if selected { "使用中" } else { "选择" },
-            );
-        } else if toggle(id) {
-            let active = settings::checked(id);
-            g.box_(
-                599,
-                y + 22,
-                46,
-                24,
-                12,
-                if active { 0x79ad16 } else { 0xdad3ce },
-            );
-            g.box_(if active { 624 } else { 602 }, y + 25, 18, 18, 9, 0xffffff);
-        } else {
-            let action = match id {
-                110 => "调整",
-                23 if END.get().is_some() => "停止",
-                23 => "开始",
-                29 => "检测",
-                26 => "重置",
-                28 => "添加",
-                _ => "执行",
-            };
-            g.box_(581, y + 17, 74, 34, 9, 0xf8efe6);
-            g.text(581, y + 17, 74, 34, 14, blue, true, action);
-        }
+
+        let selected = settings::eyes() && settings::expression() == id - 100;
+        g.box_(495, y + 17, 58, 34, 17, theme::current().surface);
+        island::preview_eyes(&g, 501, y + 17, id - 100);
+        g.box_(
+            581,
+            y + 17,
+            74,
+            34,
+            9,
+            if selected { blue } else { 0xf8efe6 },
+        );
+        g.text(
+            581,
+            y + 17,
+            74,
+            34,
+            14,
+            if selected { 0xffffff } else { blue },
+            true,
+            if selected { "使用中" } else { "选择" },
+        );
     }
 }
 unsafe fn music_page(g: &Canvas) {
@@ -430,13 +452,7 @@ unsafe fn music_click(x: i32, y: i32) {
         _ => {}
     }
 }
-fn rows_top(tab: usize) -> i32 {
-    if tab == 3 {
-        310
-    } else {
-        76
-    }
-}
+const CLOCK_TOP: i32 = 48;
 const GROUPS: [(i32, &str, &[&str]); 3] = [
     (56, "时间制式", &["24 小时", "12 小时"]),
     (101, "时段文字", &["不显示", "上午 / 下午", "详细时段"]),
@@ -448,10 +464,19 @@ unsafe fn clock_page(g: &Canvas) {
     let fmt = clock::current();
     let ink = 0x37281d;
     let muted = 0x70665e;
-    g.text(204, 8, 460, 32, 15, muted, false, "时间日期格式");
-    g.box_(198, 42, 474, 256, 14, 0xffffff);
+    g.text(
+        204,
+        CLOCK_TOP + 8,
+        460,
+        32,
+        15,
+        muted,
+        false,
+        "时间日期格式",
+    );
+    g.box_(198, CLOCK_TOP + 42, 474, 256, 14, 0xffffff);
     for (i, (y, label, items)) in GROUPS.iter().enumerate() {
-        let y = *y;
+        let y = CLOCK_TOP + *y;
         let selected = [fmt.twelve as usize, fmt.period, fmt.date][i];
         g.text(215, y, 90, 36, 14, ink, false, label);
         g.box_(GROUP_X, y, items.len() as i32 * ITEM_W, 36, 9, 0xefeae6);
@@ -475,7 +500,7 @@ unsafe fn clock_page(g: &Canvas) {
     }
     g.text(
         215,
-        139,
+        CLOCK_TOP + 139,
         445,
         28,
         12,
@@ -483,13 +508,13 @@ unsafe fn clock_page(g: &Canvas) {
         false,
         "详细时段：凌晨、上午、中午、下午、傍晚、晚上",
     );
-    for y in [172, 241] {
+    for y in [CLOCK_TOP + 172, CLOCK_TOP + 241] {
         g.box_(215, y, 439, 1, 0, 0xf0ece8);
     }
-    g.text(215, 178, 335, 27, 15, ink, false, "显示秒数");
+    g.text(215, CLOCK_TOP + 178, 335, 27, 15, ink, false, "显示秒数");
     g.text(
         215,
-        204,
+        CLOCK_TOP + 204,
         350,
         26,
         13,
@@ -499,7 +524,7 @@ unsafe fn clock_page(g: &Canvas) {
     );
     g.box_(
         609,
-        195,
+        CLOCK_TOP + 195,
         42,
         23,
         12,
@@ -507,7 +532,7 @@ unsafe fn clock_page(g: &Canvas) {
     );
     g.box_(
         if fmt.seconds { 631 } else { 612 },
-        198,
+        CLOCK_TOP + 198,
         17,
         17,
         9,
@@ -897,6 +922,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 return 0;
             }
             if TAB.get() == 8 {
+                if pages::release_action(h, x, y) {
+                    return 0;
+                }
                 pages::motion(h, y);
                 if pages::finish(h, (176..694).contains(&x) && (65..469).contains(&y)) {
                     return 0;
@@ -904,28 +932,30 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             }
             if let Some(page) = navigation(x, y) {
                 TAB.set(page);
+                InvalidateRect(h, null(), 0);
+                return 0;
             }
             if TAB.get() == 8 {
                 InvalidateRect(h, null(), 0);
                 return 0;
             }
-            let top = rows_top(TAB.get());
-            if TAB.get() == 3 && y < top {
-                clock_click(x, y);
-            } else if TAB.get() == 7 {
-                music_click(x, y);
-            } else if TAB.get() == 6 {
-                color_click(x, y);
-            } else if TAB.get() == 5 {
-                position_click(x, y);
-            } else if (198..672).contains(&x) && y >= top && (y - top) % 76 < 68 {
-                if let Some(&(id, _, _)) = rows(TAB.get()).get(((y - top) / 76) as usize) {
-                    if id == 110 {
-                        TAB.set(5);
-                    } else if id == 30 {
-                        update::browse("https://github.com/geek-fei/GlowDesk")
-                    } else {
+            match TAB.get() {
+                3 => clock_click(x, y - CLOCK_TOP),
+                7 => music_click(x, y),
+                6 => color_click(x, y),
+                5 => position_click(x, y),
+                4 if (198..672).contains(&x) && y >= 76 && (y - 76) % 76 < 68 => {
+                    if let Some(&(id, ..)) = rows(4).get(((y - 76) / 76) as usize) {
                         settings::action(id)
+                    }
+                }
+                tab => {
+                    if let Some(id) = row_hit(tab, x, y) {
+                        if id == 30 {
+                            update::browse("https://github.com/geek-fei/GlowDesk")
+                        } else {
+                            settings::action(id)
+                        }
                     }
                 }
             }
@@ -1050,8 +1080,15 @@ pub unsafe fn test() {
     assert_eq!(navigation(45, 20), None);
     assert_eq!(navigation(45, 419), None);
     assert_eq!(navigation(45, 444), Some(9));
-    for i in 0..TABS.len() {
-        let top = NAV.iter().find(|item| item.0 == i).unwrap().1;
+    for (i, top, ..) in NAV {
+        assert_eq!(
+            row_layout(i).count(),
+            if i == 4 { 0 } else { rows(i).len() }
+        );
+        for ((id, ..), y, height) in row_layout(i) {
+            assert_eq!(row_hit(i, 613, y + height / 2), Some(id));
+            assert!(y + height <= 472);
+        }
         assert_eq!(navigation(45, top + 14), Some(i));
         TAB.set(i);
         InvalidateRect(WIN.get(), null(), 0);

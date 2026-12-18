@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod music;
 use placement::Edge;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 #[derive(Clone, Copy)]
@@ -176,9 +177,10 @@ impl Drop for Canvas {
     }
 }
 const SMALL: i32 = 244;
-pub const LARGE: i32 = 392;
+pub const LARGE: i32 = 416;
 const BAR: i32 = 34;
 const HEIGHT: i32 = 154;
+const OPEN_HEIGHT: i32 = 140;
 const STEPS: i32 = 10;
 unsafe fn body_dpi(h: HWND) -> i32 {
     (GetDpiForWindow(h) as i32 * theme::body().size + 50) / 100
@@ -209,11 +211,14 @@ unsafe fn resize(h: HWND) {
             (s(SMALL + (300 - SMALL) * ease / 1000), ch)
         }
     } else if side() {
-        (s(SIDE + (LARGE - SIDE) * ease / 1000), ch)
+        (
+            s(SIDE + (LARGE - SIDE) * ease / 1000),
+            s(HEIGHT + (OPEN_HEIGHT - HEIGHT) * ease / 1000),
+        )
     } else {
         (
             s(SMALL + (LARGE - SMALL) * ease / 1000),
-            s(BAR + (HEIGHT - BAR) * ease / 1000),
+            s(BAR + (OPEN_HEIGHT - BAR) * ease / 1000),
         )
     };
     let stretch = MOTION.get().map_or(0., |m| m.stretch) * (1. - f as f32 / STEPS as f32);
@@ -243,7 +248,7 @@ unsafe fn resize(h: HWND) {
         _ => left - (w - cw) / 2,
     };
     let y = if side() {
-        top - extra / 2
+        top + (ch - b) / 2
     } else if settings::bottom() {
         top + ch - b
     } else {
@@ -299,6 +304,8 @@ pub unsafe fn pages_changed(h: HWND) {
     }
 }
 pub unsafe fn collapse(h: HWND) {
+    music::cancel(h);
+    music::reset();
     OPEN_UNTIL.set(None);
     KillTimer(h, 7);
     EXPANDED.set(false);
@@ -317,7 +324,7 @@ pub unsafe fn press(h: HWND, l: isize) {
         x: l as i16 as i32,
         y: (l >> 16) as i16 as i32,
     };
-    if !drag_zone(h, local) {
+    if music::press(h, local) || !drag_zone(h, local) {
         return;
     }
     let mut start = local;
@@ -341,6 +348,9 @@ pub unsafe fn press(h: HWND, l: isize) {
     }
 }
 pub unsafe fn pointer(h: HWND) {
+    if music::motion(h) {
+        return;
+    }
     let mut pt = zeroed();
     if GetCursorPos(&mut pt) == 0 {
         return;
@@ -460,6 +470,7 @@ unsafe fn finish_drag(h: HWND, commit: bool) -> bool {
     true
 }
 pub unsafe fn cancel(h: HWND) {
+    music::cancel(h);
     finish_drag(h, false);
 }
 pub unsafe fn nudge(delta: i32) {
@@ -480,6 +491,9 @@ pub unsafe fn nudge(delta: i32) {
     ));
 }
 pub unsafe fn poll(h: HWND) {
+    if music::dragging() {
+        return;
+    }
     if DRAG.get().is_some() {
         return;
     }
@@ -500,6 +514,7 @@ pub unsafe fn poll(h: HWND) {
         resize(h);
     }
     if f == 0 {
+        music::reset();
         KillTimer(h, 7);
     } else if f == STEPS {
         SetTimer(h, 7, 100, None);
@@ -874,18 +889,9 @@ unsafe fn cover(g: &Canvas, x: i32, y: i32, size: i32, t: &media::Track) {
         .as_ref()
         .filter(|b| b.len() == (media::SIDE * media::SIDE * 4) as usize)
     else {
-        for i in 0..size {
-            let shade = i * 100 / size;
-            g.box_(
-                x,
-                y + i,
-                size,
-                1,
-                0,
-                ((239 - shade / 2) << 16 | 72 << 8 | (161 + shade * 8 / 10)) as u32,
-            );
-        }
-        g.text(x, y, size, size, size * 2 / 3, 0xffffff, true, "♫");
+        let c = theme::current();
+        g.box_(x, y, size, size, size / 5, c.hover);
+        g.text(x, y, size, size, size / 2, c.text, true, "♫");
         return;
     };
     let mut info: BITMAPINFO = zeroed();
@@ -926,133 +932,8 @@ unsafe fn artwork(g: &Canvas, x: i32, y: i32, size: i32, t: &media::Track) {
     SelectClipRgn(g.dc, 0);
     DeleteObject(clip);
 }
-unsafe fn triangle(g: &Canvas, x: i32, y: i32, d: i32) {
-    let points = [
-        POINT {
-            x: g.s(x),
-            y: g.s(y - 7),
-        },
-        POINT {
-            x: g.s(x + 10 * d),
-            y: g.s(y),
-        },
-        POINT {
-            x: g.s(x),
-            y: g.s(y + 7),
-        },
-    ];
-    let brush = CreateSolidBrush(theme::current().text);
-    let old = SelectObject(g.dc, brush);
-    let pen = SelectObject(g.dc, GetStockObject(NULL_PEN));
-    Polygon(g.dc, points.as_ptr(), 3);
-    SelectObject(g.dc, old);
-    DeleteObject(brush);
-    SelectObject(g.dc, pen);
-}
-unsafe fn player(g: &Canvas, x: i32, y: i32, t: &media::Track) {
-    let colors = theme::current();
-    let show = lyrics::enabled(121);
-    let size = if show { 36 } else { 48 };
-    let text_x = x + 49 + size;
-    let width = if show { 91 } else { 303 - size };
-    artwork(g, x + 39, y + 5, size, t);
-    g.text(
-        text_x,
-        y + 3,
-        width,
-        24,
-        15,
-        colors.text,
-        false,
-        if t.title.is_empty() {
-            "正在播放的媒体"
-        } else {
-            &t.title
-        },
-    );
-    g.text(
-        text_x,
-        y + 27,
-        width,
-        20,
-        12,
-        colors.muted,
-        false,
-        if t.artist.is_empty() {
-            "Windows 媒体"
-        } else {
-            &t.artist
-        },
-    );
-    if show {
-        let left = x + 182;
-        if let Some(line) = lyrics::line(t, false) {
-            let (prev, next, slide) = lyrics::neighbours(t);
-            g.text(left, y + slide, 174, 18, 11, colors.muted, true, &prev);
-            g.text(left, y + 18 + slide, 174, 22, 13, colors.text, true, &line);
-            if slide <= 5 {
-                g.text(left, y + 40 + slide, 174, 18, 11, colors.muted, true, &next);
-            }
-        } else {
-            g.text(
-                left,
-                y + 14,
-                174,
-                28,
-                12,
-                colors.muted,
-                true,
-                lyrics::status(),
-            );
-        }
-    }
-    g.box_(x + 39, y + 65, 314, 4, 2, colors.hover);
-    if t.duration > 0 {
-        let width = (314 * t.position / t.duration) as i32;
-        if width > 0 {
-            g.box_(x + 39, y + 65, width, 4, 2, colors.text);
-            if theme::selected(theme::Target::Island) == theme::CLOUD {
-                let tail = width.min(56);
-                for i in 0..tail {
-                    let c = blend(colors.hover, colors.accent, (i + 1) as f32 / tail as f32);
-                    g.box_(x + 39 + width - tail + i, y + 65, 1, 4, 0, c);
-                }
-                g.box_(x + 36 + width, y + 64, 6, 6, 3, colors.text);
-            }
-        }
-        g.text(
-            x + 24,
-            y + 77,
-            84,
-            25,
-            12,
-            colors.muted,
-            false,
-            &elapsed(t.position),
-        );
-        g.text(
-            x + 296,
-            y + 77,
-            80,
-            25,
-            12,
-            colors.muted,
-            true,
-            &format!("-{}", elapsed(t.duration - t.position)),
-        );
-    }
-    for d in [-1, 1] {
-        let cx = x + 196 + 50 * d;
-        triangle(g, cx - 9 * d, y + 90, d);
-        triangle(g, cx, y + 90, d);
-    }
-    if t.playing {
-        for dx in [189, 198] {
-            g.box_(x + dx, y + 82, 5, 17, 1, colors.text);
-        }
-    } else {
-        triangle(g, x + 192, y + 90, 1);
-    }
+pub unsafe fn animate_music(h: HWND) {
+    music::animate(h);
 }
 pub unsafe fn animate_skin(h: HWND) {
     if !thin() && IsWindowVisible(h) != 0 {
@@ -1249,7 +1130,11 @@ unsafe fn spotlight(
 pub unsafe fn paint(h: HWND) {
     let mut g = Canvas::new(h);
     g.dpi = body_dpi(h);
-    let colors = theme::current();
+    let colors = if FRAME.get() >= 9 && pages::current() == Some(pages::Page::Music) {
+        music::palette()
+    } else {
+        theme::current()
+    };
     let width = (g.w * 96 + g.dpi / 2) / g.dpi;
     let height = (g.b * 96 + g.dpi / 2) / g.dpi;
     let radius = if pages::current().is_none() {
@@ -1302,6 +1187,16 @@ pub unsafe fn paint(h: HWND) {
     } else {
         None
     };
+    let expanded = FRAME.get() >= 9 && width >= 280;
+    let playing = track.as_ref().is_some_and(|t| t.playing);
+    music::timer(h, playing);
+    if expanded && pages::current() == Some(pages::Page::Music) {
+        stop_eyes(h);
+        let left = (width - LARGE) / 2;
+        music::draw(&g, left, track.as_ref(), &date, &time);
+        pages::nav(&g, left, BAR, pages::Page::Music);
+        return;
+    }
     if let Some(song) = track
         .as_ref()
         .filter(|t| t.playing && FRAME.get() == 0 && lyrics::enabled(122))
@@ -1315,9 +1210,10 @@ pub unsafe fn paint(h: HWND) {
                 artwork(&g, 5, 6, 26, song);
             }
             let start = if cover { 36 } else { 5 };
-            let count = if cover { 8 } else { 11 };
+            let count = if cover { 7 } else { 9 };
             let chars: Vec<_> = label.chars().filter(|c| !c.is_whitespace()).collect();
-            let start = start + (height - start - (chars.len().min(count) as i32) * 13).max(0) / 2;
+            let start =
+                start + (height - 18 - start - (chars.len().min(count) as i32) * 13).max(0) / 2;
             for (i, ch) in chars.iter().take(count).enumerate() {
                 let c = if i + 1 == count && chars.len() > count {
                     '…'
@@ -1343,7 +1239,7 @@ pub unsafe fn paint(h: HWND) {
             g.text(
                 x + margin,
                 y,
-                SMALL - margin - 10,
+                SMALL - margin - 35,
                 BAR,
                 14,
                 colors.text,
@@ -1351,6 +1247,12 @@ pub unsafe fn paint(h: HWND) {
                 label,
             );
         }
+        music::bars(
+            &g,
+            if side() { width / 2 } else { x + SMALL - 19 },
+            if side() { height - 11 } else { y + 17 },
+            true,
+        );
         return;
     }
     if !show_eyes() {
@@ -1377,7 +1279,6 @@ pub unsafe fn paint(h: HWND) {
             DI_NORMAL,
         );
     }
-    let expanded = FRAME.get() >= 9 && width >= 280;
     if expanded {
         // Keep the date and time together regardless of the active page or dock.
         let center = width / 2;
@@ -1432,11 +1333,27 @@ pub unsafe fn paint(h: HWND) {
             );
             top += step;
         }
-        if END.get().is_some() {
+        if playing {
+            music::bars(&g, l + 18, 145, true);
+        } else if END.get().is_some() {
             g.box_(l + 14, 140, 8, 3, 1, colors.accent);
         }
     } else {
-        if mode == 0 {
+        if playing {
+            music::bars(&g, x + SMALL - 19, y + 17, true);
+            if mode == 0 {
+                g.text(x + 40, y, 169, BAR, 14, colors.text, true, &time);
+            } else {
+                let d = if mode == 1 { lunar_text } else { &date };
+                if mode == 3 {
+                    g.text(x + 39, y + 2, 77, 15, 11, colors.muted, true, d);
+                    g.text(x + 39, y + 17, 77, 15, 11, colors.muted, true, lunar_text);
+                } else {
+                    g.text(x + 39, y, 77, BAR, 11, colors.muted, true, d);
+                }
+                g.text(x + 115, y, 98, BAR, 13, colors.text, true, &time);
+            }
+        } else if mode == 0 {
             g.text(x + 40, y, 190, BAR, 15, colors.text, true, &time);
         } else {
             match mode {
@@ -1463,21 +1380,7 @@ pub unsafe fn paint(h: HWND) {
     let left = (width - LARGE) / 2;
     let top = BAR;
     if let Some(song) = &track {
-        for i in 0..5 {
-            let bar = if song.playing {
-                [8, 14, 6, 11, 5][(i + t.wSecond as usize) % 5]
-            } else {
-                3
-            };
-            g.box_(
-                left + 347 + i as i32 * 4,
-                17 - bar / 2,
-                2,
-                bar,
-                1,
-                colors.text,
-            );
-        }
+        music::bars(&g, left + 367, 17, song.playing);
     }
     pages::nav(&g, left, top, page);
     let info = |title: &str, detail: &str| {
@@ -1503,13 +1406,7 @@ pub unsafe fn paint(h: HWND) {
         );
     };
     match page {
-        pages::Page::Music => {
-            if let Some(song) = track {
-                player(&g, left, top, &song);
-            } else {
-                info("音乐", "在播放器中播放音乐后，这里会显示曲目信息");
-            }
-        }
+        pages::Page::Music => unreachable!(),
         pages::Page::Focus => {
             let remaining = END.get().map_or(0, |end| {
                 end.saturating_duration_since(Instant::now()).as_secs()
@@ -1519,44 +1416,30 @@ pub unsafe fn paint(h: HWND) {
         pages::Page::Memory => info(&settings::memory(), "系统内存使用率"),
     }
 }
-fn control(x: i32, y: i32) -> Option<media::Command> {
-    if !(70..112).contains(&y) {
-        return None;
-    }
-    match x {
-        125..=167 => Some(media::Command::Previous),
-        175..=217 => Some(media::Command::Toggle),
-        225..=267 => Some(media::Command::Next),
-        _ => None,
-    }
-}
 pub unsafe fn wheel(h: HWND, delta: i16, horizontal: bool) {
+    if music::wheel(h, delta, horizontal) {
+        return;
+    }
     if FRAME.get() == STEPS && delta != 0 && DRAG.get().is_none() {
         pages::step(h, if (delta > 0) == horizontal { 1 } else { -1 });
     }
 }
 pub unsafe fn click(h: HWND, l: isize) {
-    if finish_drag(h, true) {
-        return;
-    }
-    if FRAME.get() != STEPS {
+    if music::release(h, l) || finish_drag(h, true) || FRAME.get() != STEPS {
         return;
     }
     let dp = |v: i16| v as i32 * 96 / body_dpi(h);
-    let y = dp((l >> 16) as i16) - BAR;
-    let x = dp(l as i16);
-    if pages::nav_click(h, x, y)
-        || pages::current() != Some(pages::Page::Music)
-        || media::current().is_none()
-    {
+    let (x, y) = (dp(l as i16), dp((l >> 16) as i16));
+    if pages::nav_click(h, x, y - BAR) {
         return;
     }
-    if lyrics::enabled(121) && (182..356).contains(&x) && (0..60).contains(&y) {
-        lyrics::request_online(h);
+    if settings::music() && (353..381).contains(&x) && y < 32 && media::current().is_some() {
+        pages::select_music();
+        InvalidateRect(h, null(), 0);
         return;
     }
-    if let Some(cmd) = control(x, y) {
-        media::request(h, cmd);
+    if pages::current() == Some(pages::Page::Music) {
+        music::click(h, x, y);
     }
 }
 pub unsafe fn test(h: HWND) {
@@ -1662,6 +1545,11 @@ pub unsafe fn test(h: HWND) {
     FRAME.set(STEPS);
     resize(h);
     UpdateWindow(h);
+    theme::select(theme::Target::Island, 2);
+    settings::action(4);
+    pages::select_music();
+    SendMessageW(h, WM_PAINT, 0, 0);
+    assert!(!music::dragging());
     media::preview(true);
     lyrics::sync(h);
     for _ in 0..100 {
@@ -1678,6 +1566,30 @@ pub unsafe fn test(h: HWND) {
     animate_eyes(h);
     InvalidateRect(h, null(), 0);
     UpdateWindow(h);
+    SendMessageW(h, WM_PAINT, 0, 0);
+    let dpi = body_dpi(h);
+    assert!(music::press(
+        h,
+        POINT {
+            x: 132 * dpi / 96,
+            y: 82 * dpi / 96
+        }
+    ));
+    assert!(music::dragging());
+    music::cancel(h);
+    assert!(!music::dragging());
+    music::click(h, 74, 118);
+    assert!(!lyrics::enabled(121));
+    music::click(h, 74, 118);
+    assert!(lyrics::enabled(121));
+    music::click(h, 310, 118);
+    assert!(lyrics::enabled(122));
+    music::click(h, 310, 118);
+    assert!(!lyrics::enabled(122));
+    collapse(h);
+    SendMessageW(h, WM_PAINT, 0, 0);
+    settings::action(4);
+    theme::select(theme::Target::Island, 0);
     media::preview(false);
     lyrics::sync(h);
     placement::dock(Edge::Bottom);
@@ -1694,6 +1606,13 @@ pub unsafe fn drag_zone(h: HWND, p: POINT) -> bool {
     let mut r = zeroed();
     GetClientRect(h, &mut r);
     if FRAME.get() >= 9 && pages::current().is_some() {
+        let x = p.x * 96 / dpi;
+        if (353..381).contains(&x) && settings::music() && media::current().is_some() {
+            return false;
+        }
+        if pages::current() == Some(pages::Page::Music) {
+            return p.y < 22 * dpi / 96 && !(40..110).contains(&x) && x < 380;
+        }
         return p.y < BAR * dpi / 96;
     }
     match placement::current().edge {
@@ -1706,8 +1625,17 @@ pub unsafe fn drag_zone(h: HWND, p: POINT) -> bool {
 #[test]
 fn calendar_and_controls() {
     assert_eq!(lunar(2024, 2, 10).as_deref(), Some("正月初一"));
-    assert!(matches!(control(196, 90), Some(media::Command::Toggle)));
-    assert!(matches!(control(146, 90), Some(media::Command::Previous)));
-    assert!(matches!(control(246, 90), Some(media::Command::Next)));
-    assert!(control(196, 30).is_none());
+    assert!(matches!(
+        music::control(210, 118),
+        Some(media::Command::Toggle)
+    ));
+    assert!(matches!(
+        music::control(160, 118),
+        Some(media::Command::Previous)
+    ));
+    assert!(matches!(
+        music::control(258, 118),
+        Some(media::Command::Next)
+    ));
+    assert!(music::control(196, 30).is_none());
 }

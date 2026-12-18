@@ -374,7 +374,9 @@ pub unsafe fn sync(h: HWND) {
             let smoke = settings::smoke();
             std::thread::spawn(move || {
                 let rows = if smoke {
-                    parse("[00:00]音乐预览\n[01:20]同步歌词测试")
+                    parse(
+                        "[00:00]窗边回响着熟悉的旋律\n[01:20]同步歌词测试\n[01:24]再听一遍这段旋律",
+                    )
                 } else {
                     lookup(&song)
                 };
@@ -510,7 +512,7 @@ pub fn line(t: &media::Track, compact: bool) -> Option<String> {
         let i = index(&s.lines, now).checked_sub(1)?;
         let (start, text) = &s.lines[i];
         let duration = s.lines.get(i + 1).map_or(5500, |n| n.0 - start);
-        let part = phrase(text, now - start, duration, if compact { 155 } else { 124 });
+        let part = phrase(text, now - start, duration, if compact { 136 } else { 180 });
         (!part.is_empty()).then(|| part.to_owned())
     })
 }

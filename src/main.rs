@@ -123,6 +123,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
         WM_LBUTTONDOWN => island::press(h, l),
         WM_CAPTURECHANGED | WM_CANCELMODE => island::cancel(h),
         WM_KEYDOWN if w == 27 => island::cancel(h),
+        WM_TIMER if w == 12 => island::animate_music(h),
         WM_TIMER if w == 11 => island::animate_skin(h),
         WM_TIMER if w == 10 => island::animate_motion(h),
         WM_TIMER if w == 7 => island::poll(h),
@@ -141,6 +142,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
         WM_TIMER => {
             if END.get().is_some_and(|d| d <= Instant::now()) {
                 END.set(None);
+                panel::refresh_pages();
                 island::pages_changed(h);
                 notice(h, "25 分钟专注结束，休息一下吧。");
             }

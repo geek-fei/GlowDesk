@@ -14,6 +14,7 @@ pub const SIDE: i32 = 112;
 #[derive(Default, Clone)]
 pub struct Track {
     pub title: String,
+    pub volume: Option<(u32, bool)>,
     pub qq: bool,
     pub artist: String,
     pub playing: bool,
@@ -36,7 +37,11 @@ impl Track {
         self.millis.saturating_add(delta)
     }
 }
+#[derive(Clone, Copy)]
 pub enum Command {
+    Seek(i64),
+    Volume(u32),
+    Mute,
     Refresh,
     Previous,
     Toggle,
@@ -73,7 +78,10 @@ pub fn request(h: isize, command: Command) {
                 if manager.is_none() {
                     manager = Manager::RequestAsync().and_then(|op| op.get()).ok();
                 }
-                let next = manager.as_ref().and_then(|m| read(m, cmd).ok());
+                let next = manager
+                    .as_ref()
+                    .and_then(|m| read(m, cmd).ok())
+                    .filter(|t| !t.title.trim().is_empty());
                 if let Ok(mut state) = TRACK.lock() {
                     *state = next;
                 }
@@ -96,13 +104,81 @@ pub fn request(h: isize, command: Command) {
     let _ = sender.try_send(command);
 }
 
+// Only adjust an unambiguous audio session belonging to the active player.
+unsafe fn app_volume(source: &str, cmd: Command) -> Option<(u32, bool)> {
+    use windows::{
+        core::Interface,
+        Win32::{Media::Audio::*, System::Com::*},
+    };
+    let source = source.to_lowercase();
+    let key = source
+        .split('!')
+        .next()?
+        .rsplit(['/', '\\'])
+        .next()?
+        .trim_end_matches(".exe");
+    if key.len() < 3 {
+        return None;
+    }
+    let devices: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let endpoint = devices.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+    let mgr: IAudioSessionManager2 = endpoint.Activate(CLSCTX_ALL, None).ok()?;
+    let list = mgr.GetSessionEnumerator().ok()?;
+    let mut found = None;
+    for i in 0..list.GetCount().ok()? {
+        let Ok(session) = list.GetSession(i) else {
+            continue;
+        };
+        let Ok(control) = session.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let Ok(ptr) = control.GetSessionIdentifier() else {
+            continue;
+        };
+        let id = ptr.to_string().unwrap_or_default().to_lowercase();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        if !id
+            .split(['\\', '/', '|', '%', '!'])
+            .any(|name| name.trim_end_matches(".exe") == key)
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = session.cast::<ISimpleAudioVolume>().ok();
+    }
+    let v = found?;
+    match cmd {
+        Command::Volume(level) => {
+            v.SetMasterVolume(level.min(100) as f32 / 100., std::ptr::null())
+                .ok()?;
+        }
+        Command::Mute => {
+            v.SetMute(!v.GetMute().ok()?.as_bool(), std::ptr::null())
+                .ok()?;
+        }
+        _ => {}
+    }
+    Some((
+        (v.GetMasterVolume().ok()? * 100.).round() as u32,
+        v.GetMute().ok()?.as_bool(),
+    ))
+}
 fn read(manager: &Manager, cmd: Command) -> Result<Track> {
     let session = manager.GetCurrentSession()?;
     let operation = match cmd {
         Command::Previous => session.TrySkipPreviousAsync().ok(),
         Command::Toggle => session.TryTogglePlayPauseAsync().ok(),
         Command::Next => session.TrySkipNextAsync().ok(),
-        Command::Refresh => None,
+        Command::Seek(ms) => {
+            let start = session.GetTimelineProperties()?.StartTime()?.Duration;
+            session
+                .TryChangePlaybackPositionAsync(start.saturating_add(ms.saturating_mul(10000)))
+                .ok()
+        }
+        _ => None,
     };
     if let Some(op) = operation {
         let _ = op.get();
@@ -116,13 +192,16 @@ fn read(manager: &Manager, cmd: Command) -> Result<Track> {
         .filter(|t| t.title == title && t.artist == artist)
         .and_then(|t| t.cover)
         .or_else(|| decode(&props).ok());
+    if title.trim().is_empty() {
+        return Ok(Track::default());
+    }
+    let source = session
+        .SourceAppUserModelId()
+        .unwrap_or_default()
+        .to_string_lossy();
     let mut track = Track {
-        qq: session
-            .SourceAppUserModelId()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("qqmusic"),
+        qq: source.to_ascii_lowercase().contains("qqmusic"),
+        volume: unsafe { app_volume(&source, cmd) },
         title,
         artist,
         playing,
@@ -181,7 +260,8 @@ fn decode(props: &Properties) -> Result<Arc<[u8]>> {
 pub fn preview(show: bool) {
     assert!(super::settings::smoke());
     *TRACK.lock().unwrap() = show.then(|| Track {
-        title: "测试曲目".into(),
+        title: "沿途的风（现场版）".into(),
+        volume: Some((56, false)),
         artist: "测试歌手".into(),
         playing: true,
         duration: 200,

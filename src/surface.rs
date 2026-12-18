@@ -165,6 +165,37 @@ impl Surface {
             h,
         }
     }
+    // Supersample the small power symbol in logical coordinates. Both the
+    // ring and bolt share one mask so the centre keeps its real background.
+    pub unsafe fn power_symbol(&self, cx: i32, cy: i32, dpi: i32, color: u32) {
+        if self.bits.is_null() {
+            return;
+        }
+        let scale = dpi as f32 / 96.;
+        let extent = (8.5 * scale).ceil() as i32;
+        let ink = color.swap_bytes() >> 8;
+        GdiFlush();
+        for y in (cy - extent).max(0)..(cy + extent).min(self.h) {
+            for x in (cx - extent).max(0)..(cx + extent).min(self.w) {
+                let mut samples = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let u = ((x - cx) as f32 + (sx as f32 + 0.5) * 0.25) / scale;
+                        let v = ((y - cy) as f32 + (sy as f32 + 0.5) * 0.25) / scale;
+                        let r2 = u * u + v * v;
+                        let (a, b) = if v > 0. { (-u, -v) } else { (u, v) };
+                        let bolt = b >= -4.7 && a >= -2.7 - b * 0.87 && a <= 1.0 - b * 0.13
+                            || b >= -0.85 && a <= 2.7 - b * 0.87 && a >= -1.0 - b * 0.13;
+                        if (6.05 * 6.05..=8. * 8.).contains(&r2) || bolt {
+                            samples += 1;
+                        }
+                    }
+                }
+                let pixel = self.bits.add((y * self.w + x) as usize);
+                *pixel = mix(*pixel, ink, (samples * 255 + 8) / 16);
+            }
+        }
+    }
     pub unsafe fn chevron(&self, cx: i32, cy: i32, span: i32, down: bool, color: u32) {
         if self.bits.is_null() {
             return;
