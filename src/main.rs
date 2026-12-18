@@ -33,7 +33,7 @@ use windows_sys::Win32::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const NAME: &str = "GlowDesk";
-thread_local! {static END:Cell<Option<Instant>>=const{Cell::new(None)};}
+mod focus;
 unsafe fn logo(px: i32) -> HICON {
     LoadImageW(
         GetModuleHandleW(null()),
@@ -140,12 +140,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             DestroyWindow(h);
         }
         WM_TIMER => {
-            if END.get().is_some_and(|d| d <= Instant::now()) {
-                END.set(None);
-                panel::refresh_pages();
-                island::pages_changed(h);
-                notice(h, "25 分钟专注结束，休息一下吧。");
-            }
+            focus::tick(h);
+            panel::refresh_pages();
             island::tick(h);
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => place(h),

@@ -12,7 +12,7 @@ thread_local! {
  static TAB:Cell<usize>=const{Cell::new(0)};
 }
 // The same rows define navigation order, labels and hit boxes.
-const NAV: [(usize, i32, char, u32, &str); 9] = [
+const NAV: [(usize, i32, char, u32, &str); 10] = [
     (0, 36, '\u{e713}', 0xc36a32, "启动与显示"),
     (6, 71, '\u{e790}', 0x217ad3, "外观"),
     (1, 136, '\u{e80a}', 0xb47613, "格子管理"),
@@ -21,6 +21,7 @@ const NAV: [(usize, i32, char, u32, &str); 9] = [
     (3, 271, '\u{e823}', 0x3970d6, "时间与日期"),
     (4, 306, '\u{e899}', 0x7652d6, "眼睛表情"),
     (7, 341, '\u{e8d6}', 0xa845bb, "音乐"),
+    (2, 376, '\u{e916}', 0x327ee8, "专注"),
     (9, 430, '\u{e946}', 0x806b5f, "关于"),
 ];
 fn navigation(x: i32, y: i32) -> Option<usize> {
@@ -32,9 +33,9 @@ fn navigation(x: i32, y: i32) -> Option<usize> {
         .map(|v| v.0)
 }
 unsafe fn menu_icon(g: &Canvas, y: i32, symbol: char, color: u32) {
-    g.box_(19, y + 3, 23, 23, 6, color);
+    g.box_(20, y + 4, 21, 21, 5, color);
     let font = CreateFontW(
-        -g.s(15),
+        -g.s(14),
         0,
         0,
         0,
@@ -103,9 +104,24 @@ fn rows(page: usize) -> &'static [Row] {
         _ => &[],
     }
 }
-pub(super) unsafe fn switch(g: &Canvas, x: i32, y: i32, on: bool) {
-    g.box_(x, y, 40, 23, 12, if on { 0x55ba2c } else { 0xd6d0ca });
-    g.box_(x + if on { 20 } else { 3 }, y + 3, 17, 17, 9, 0xffffff);
+pub(super) unsafe fn switch(g: &Canvas, cy: i32, on: bool) {
+    switch_state(g, cy, on, true);
+}
+unsafe fn switch_state(g: &Canvas, cy: i32, on: bool, enabled: bool) {
+    g.box_(
+        621,
+        cy - 10,
+        34,
+        20,
+        10,
+        if on && enabled { 0x55ba2c } else { 0xd6d0ca },
+    );
+    g.box_(if on { 637 } else { 623 }, cy - 8, 16, 16, 8, 0xffffff);
+}
+pub(super) unsafe fn action_button(g: &Canvas, cy: i32, label: &str) {
+    let w = if label.chars().count() > 2 { 74 } else { 58 };
+    g.box_(655 - w, cy - 13, w, 26, 7, 0xf8efe6);
+    g.text(655 - w, cy - 13, w, 26, 13, 0xc45918, true, label);
 }
 // Section, y, number of rows, height. Shared geometry prevents clicks in gaps.
 type Section = (&'static str, i32, usize, i32);
@@ -136,7 +152,7 @@ fn row_hit(tab: usize, x: i32, y: i32) -> Option<u16> {
 }
 unsafe fn grouped_page(g: &Canvas, tab: usize) {
     for &(name, top, count, height) in sections(tab) {
-        g.text(202, top - 29, 420, 25, 13, 0x61544b, false, name);
+        g.text(202, top - 29, 420, 25, 12, 0x706359, false, name);
         g.box_(198, top, 474, count as i32 * height, 12, 0xffffff);
         for i in 1..count as i32 {
             g.box_(215, top + i * height, 440, 1, 0, 0xf0ece8);
@@ -144,8 +160,8 @@ unsafe fn grouped_page(g: &Canvas, tab: usize) {
     }
     for ((id, title, desc), top, height) in row_layout(tab) {
         let cy = top + height / 2;
-        g.text(215, cy - 23, 345, 25, 15, 0x37281d, false, title);
-        g.text(215, cy + 1, 345, 23, 12, 0x61544b, false, desc);
+        g.text(215, cy - 23, 345, 25, 14, 0x37281d, false, title);
+        g.text(215, cy + 1, 345, 23, 12, 0x706359, false, desc);
         let action = match id {
             20 => "显示",
             25 => "隐藏",
@@ -155,12 +171,11 @@ unsafe fn grouped_page(g: &Canvas, tab: usize) {
             30 => "打开",
             31 => "全部还原",
             _ => {
-                switch(g, 611, cy - 11, settings::checked(id));
+                switch(g, cy, settings::checked(id));
                 continue;
             }
         };
-        g.box_(575, cy - 15, 80, 30, 9, 0xf8efe6);
-        g.text(575, cy - 15, 80, 30, 13, 0xc45918, true, action);
+        action_button(g, cy, action);
     }
 }
 unsafe fn window(title: &str, w: i32, b: i32, proc: WNDPROC) -> HWND {
@@ -199,6 +214,10 @@ unsafe fn window(title: &str, w: i32, b: i32, proc: WNDPROC) -> HWND {
         null(),
     )
 }
+pub unsafe fn open_focus() {
+    TAB.set(2);
+    open();
+}
 pub unsafe fn open() {
     let mut h = WIN.get();
     if h == 0 {
@@ -217,7 +236,7 @@ pub unsafe fn active() -> bool {
 }
 pub unsafe fn refresh_pages() {
     let h = WIN.get();
-    if h != 0 && TAB.get() == 8 {
+    if h != 0 && matches!(TAB.get(), 2 | 8) {
         InvalidateRect(h, null(), 0);
     }
 }
@@ -231,7 +250,7 @@ unsafe fn paint(h: HWND) {
     let g = Canvas::new(h);
     let tab = TAB.get();
     let ink = 0x37281d;
-    let muted = 0x61544b;
+    let muted = 0x706359;
     let blue = 0xc45918;
     g.box_(0, 0, 697, 475, 0, 0xf9f7f5);
     g.box_(0, 0, 176, 475, 0, 0xf3efeb);
@@ -250,7 +269,7 @@ unsafe fn paint(h: HWND) {
             y,
             114,
             29,
-            14,
+            13,
             if tab == i { ink } else { 0x373737 },
             false,
             label,
@@ -262,14 +281,18 @@ unsafe fn paint(h: HWND) {
             244,
             460,
             26,
-            13,
+            12,
             muted,
             false,
             &format!("浮光桌面  v{VERSION}"),
         );
     }
     if let Some(item) = NAV.iter().find(|v| v.0 == tab) {
-        g.text(204, 10, 470, 44, 23, ink, false, item.4);
+        g.text(204, 10, 470, 44, 20, ink, false, item.4);
+    }
+    if tab == 2 {
+        focus::panel(&g);
+        return;
     }
     if tab == 3 {
         clock_page(&g);
@@ -298,8 +321,8 @@ unsafe fn paint(h: HWND) {
     for (j, &(id, title, desc)) in rows(tab).iter().enumerate() {
         let y = 76 + 76 * j as i32;
         g.box_(198, y, 474, 68, 12, 0xffffff);
-        g.text(216, y + 6, 336, 27, 15, ink, false, title);
-        g.text(216, y + 33, 350, 25, 13, muted, false, desc);
+        g.text(216, y + 6, 336, 27, 14, ink, false, title);
+        g.text(216, y + 33, 350, 25, 12, muted, false, desc);
 
         let selected = settings::eyes() && settings::expression() == id - 100;
         g.box_(495, y + 17, 58, 34, 17, theme::current().surface);
@@ -317,7 +340,7 @@ unsafe fn paint(h: HWND) {
             y + 17,
             74,
             34,
-            14,
+            13,
             if selected { 0xffffff } else { blue },
             true,
             if selected { "使用中" } else { "选择" },
@@ -333,8 +356,8 @@ unsafe fn music_page(g: &Canvas) {
     g.box_(198, 76, 474, 70, 12, 0xffffff);
     g.box_(215, 93, 36, 36, 9, 0x7548f5);
     g.text(215, 91, 36, 38, 23, 0xffffff, true, "♫");
-    g.text(264, 86, 190, 25, 16, ink, false, "音乐");
-    g.text(264, 111, 235, 23, 13, gray, false, "播放控制与同步歌词");
+    g.text(264, 86, 190, 25, 15, ink, false, "音乐");
+    g.text(264, 111, 235, 23, 12, gray, false, "播放控制与同步歌词");
     g.box_(535, 100, 55, 22, 11, if on { 0xe6f5e4 } else { track });
     g.text(
         535,
@@ -346,41 +369,16 @@ unsafe fn music_page(g: &Canvas) {
         true,
         if on { "已开启" } else { "已关闭" },
     );
-    g.box_(600, 96, 55, 30, 8, track);
-    g.text(
-        600,
-        96,
-        55,
-        30,
-        14,
-        ink,
-        true,
-        if on { "打开" } else { "开启" },
-    );
-    g.text(201, 154, 200, 26, 13, gray, false, "歌词");
+    action_button(g, 111, if on { "打开" } else { "开启" });
+    g.text(201, 154, 200, 26, 12, gray, false, "歌词");
     g.box_(198, 183, 474, 232, 12, 0xffffff);
     for y in [261, 329] {
         g.box_(215, y, 440, 1, 0, 0xf0eae4);
     }
     for (y, title, id) in [(183, "岛上歌词", 122), (261, "展开时显示歌词", 121)] {
-        g.text(215, y + 9, 355, 24, 15, text, false, title);
+        g.text(215, y + 9, 355, 24, 14, text, false, title);
         let active = lyrics::enabled(id);
-        g.box_(
-            618,
-            y + 24,
-            37,
-            22,
-            11,
-            if active && on { 0x55ba2c } else { 0xd6d0ca },
-        );
-        g.box_(
-            621 + if active { 15 } else { 0 },
-            y + 27,
-            16,
-            16,
-            8,
-            0xffffff,
-        );
+        switch_state(g, y + 35, active, on);
     }
     let hint = if on { gray } else { text };
     g.text(
@@ -404,7 +402,7 @@ unsafe fn music_page(g: &Canvas) {
         "无同步歌词时显示封面和歌名。",
     );
     g.text(215, 294, 382, 22, 12, hint, false, "在播放器右侧同步滚动");
-    g.text(215, 344, 210, 30, 15, text, false, "时间偏移");
+    g.text(215, 344, 210, 30, 14, text, false, "时间偏移");
     for (x, t) in [(505, "−"), (625, "+")] {
         g.box_(x, 344, 30, 30, 15, track);
         g.text(x, 344, 30, 30, 17, text, true, t);
@@ -415,7 +413,7 @@ unsafe fn music_page(g: &Canvas) {
         344,
         78,
         30,
-        14,
+        13,
         text,
         true,
         &format!("{:.2} 秒", lyrics::advance() as f64 / 1000.),
@@ -433,7 +431,7 @@ unsafe fn music_page(g: &Canvas) {
 }
 unsafe fn music_click(x: i32, y: i32) {
     let root = settings::ROOT.get();
-    if (600..655).contains(&x) && (96..126).contains(&y) {
+    if (597..655).contains(&x) && (96..126).contains(&y) {
         if settings::music() {
             island::open_music(root);
         } else {
@@ -469,7 +467,7 @@ unsafe fn clock_page(g: &Canvas) {
         CLOCK_TOP + 8,
         460,
         32,
-        15,
+        14,
         muted,
         false,
         "时间日期格式",
@@ -478,7 +476,7 @@ unsafe fn clock_page(g: &Canvas) {
     for (i, (y, label, items)) in GROUPS.iter().enumerate() {
         let y = CLOCK_TOP + *y;
         let selected = [fmt.twelve as usize, fmt.period, fmt.date][i];
-        g.text(215, y, 90, 36, 14, ink, false, label);
+        g.text(215, y, 90, 36, 13, ink, false, label);
         g.box_(GROUP_X, y, items.len() as i32 * ITEM_W, 36, 9, 0xefeae6);
         for (j, item) in items.iter().enumerate() {
             let x = GROUP_X + j as i32 * ITEM_W;
@@ -491,7 +489,7 @@ unsafe fn clock_page(g: &Canvas) {
                 y,
                 ITEM_W,
                 36,
-                13,
+                12,
                 if selected == j { ink } else { muted },
                 true,
                 item,
@@ -511,33 +509,18 @@ unsafe fn clock_page(g: &Canvas) {
     for y in [CLOCK_TOP + 172, CLOCK_TOP + 241] {
         g.box_(215, y, 439, 1, 0, 0xf0ece8);
     }
-    g.text(215, CLOCK_TOP + 178, 335, 27, 15, ink, false, "显示秒数");
+    g.text(215, CLOCK_TOP + 178, 335, 27, 14, ink, false, "显示秒数");
     g.text(
         215,
         CLOCK_TOP + 204,
         350,
         26,
-        13,
+        12,
         muted,
         false,
         &format!("时间显示为 {}", fmt.time(14, 32, 8)),
     );
-    g.box_(
-        609,
-        CLOCK_TOP + 195,
-        42,
-        23,
-        12,
-        if fmt.seconds { 0x53b62d } else { 0xdad3ce },
-    );
-    g.box_(
-        if fmt.seconds { 631 } else { 612 },
-        CLOCK_TOP + 198,
-        17,
-        17,
-        9,
-        0xffffff,
-    );
+    switch(g, CLOCK_TOP + 206, fmt.seconds);
 }
 unsafe fn clock_click(x: i32, y: i32) {
     let mut fmt = clock::current();
@@ -569,9 +552,9 @@ unsafe fn color_page(g: &Canvas) {
     let ink = 0x302822;
     let gray = 0x625c56;
     let track = 0xefeae5;
-    let label = |x, y, w, t: &str| g.text(x, y, w, 28, 15, ink, false, t);
-    let note = |y, t: &str| g.text(215, y, 443, 24, 13, gray, false, t);
-    g.text(204, 53, 400, 24, 14, gray, false, "皮肤与岛体外观");
+    let label = |x, y, w, t: &str| g.text(x, y, w, 28, 14, ink, false, t);
+    let note = |y, t: &str| g.text(215, y, 443, 24, 12, gray, false, t);
+    g.text(204, 53, 400, 24, 13, gray, false, "皮肤与岛体外观");
     g.box_(198, 77, 474, 217, 13, 0xffffff);
     g.box_(215, 195, 440, 1, 0, track);
     for (y, title) in [
@@ -595,7 +578,7 @@ unsafe fn color_page(g: &Canvas) {
                 y,
                 89,
                 36,
-                14,
+                13,
                 if i == index { ink } else { gray },
                 true,
                 name,
@@ -625,7 +608,7 @@ unsafe fn color_page(g: &Canvas) {
         197,
         170,
         36,
-        13,
+        12,
         gray,
         false,
         if b.notch {
@@ -636,17 +619,17 @@ unsafe fn color_page(g: &Canvas) {
     );
     g.box_(296, 245, 180, 8, 4, track);
     let knob = THUMB.get().unwrap_or(296 + (b.size - 80) * 3);
-    g.box_(knob - 12, 237, 24, 24, 12, gray);
-    g.box_(knob - 11, 238, 22, 22, 11, track);
+    g.box_(knob - 10, 239, 20, 20, 10, gray);
+    g.box_(knob - 9, 240, 18, 18, 9, track);
     g.box_(499, 234, 58, 30, 8, track);
-    g.text(499, 234, 58, 30, 14, ink, true, &format!("{}%", b.size));
+    g.text(499, 234, 58, 30, 13, ink, true, &format!("{}%", b.size));
     g.box_(567, 234, 87, 30, 8, 0xf5f3f1);
     g.text(
         567,
         234,
         87,
         30,
-        14,
+        13,
         if b.size == 100 { 0x726c65 } else { ink },
         true,
         "恢复默认",
@@ -664,7 +647,7 @@ unsafe fn color_page(g: &Canvas) {
             "深海 · 蓝紫薄雾中，微光和气泡缓慢浮动。",
         ][skin],
     );
-    g.text(204, 299, 400, 27, 14, gray, false, "岛体显示");
+    g.text(204, 299, 400, 27, 13, gray, false, "岛体显示");
     g.box_(198, 327, 474, 132, 13, 0xffffff);
     g.box_(215, 392, 440, 1, 0, track);
     for (y, name, desc, on) in [
@@ -678,15 +661,7 @@ unsafe fn color_page(g: &Canvas) {
     ] {
         label(215, y, 330, name);
         note(y + 25, desc);
-        g.box_(
-            612,
-            y + 14,
-            42,
-            24,
-            12,
-            if on { 0x55bb2e } else { 0xd7d0ca },
-        );
-        g.box_(615 + if on { 18 } else { 0 }, y + 17, 18, 18, 9, 0xffffff);
+        switch(g, y + 26, on);
     }
 }
 unsafe fn slider(x: i32, save: bool) {
@@ -725,11 +700,11 @@ unsafe fn position_page(g: &Canvas) {
     let ink = 0x37281d;
     let blue = 0xc45918;
     g.box_(198, 72, 474, 188, 14, 0xffffff);
-    g.text(216, 80, 425, 32, 15, ink, false, "停靠边缘");
+    g.text(216, 80, 425, 32, 14, ink, false, "停靠边缘");
     for (i, edge) in placement::EDGES.iter().enumerate() {
         let x = 212 + i as i32 * 112;
         let selected = p.edge == *edge;
-        let color = if selected { blue } else { 0x61544b };
+        let color = if selected { blue } else { 0x706359 };
         g.box_(x, 120, 106, 122, 11, if selected { blue } else { 0xe9e5e0 });
         g.box_(
             x + 2,
@@ -748,7 +723,7 @@ unsafe fn position_page(g: &Canvas) {
             Right => (80, 151, 6, 28),
         };
         g.box_(x + dx, dy, w, h, 3, color);
-        g.text(x, 196, 106, 32, 15, color, true, edge.name());
+        g.text(x, 196, 106, 32, 14, color, true, edge.name());
     }
     g.box_(198, 272, 474, 113, 14, 0xffffff);
     g.text(
@@ -756,7 +731,7 @@ unsafe fn position_page(g: &Canvas) {
         280,
         210,
         30,
-        15,
+        14,
         ink,
         false,
         if p.edge.side() {
@@ -770,8 +745,8 @@ unsafe fn position_page(g: &Canvas) {
         314,
         166,
         26,
-        13,
-        0x61544b,
+        12,
+        0x706359,
         false,
         &format!("{}  ·  {:.1}%", p.edge.name(), p.offset as f32 / 100.),
     );
@@ -802,8 +777,8 @@ unsafe fn position_page(g: &Canvas) {
         392,
         468,
         28,
-        13,
-        0x61544b,
+        12,
+        0x706359,
         false,
         "拖动灵动岛沿边移动，靠近其他边缘时换边，居中时自动吸附。",
     );
@@ -812,8 +787,8 @@ unsafe fn position_page(g: &Canvas) {
         419,
         468,
         28,
-        13,
-        0x61544b,
+        12,
+        0x706359,
         false,
         "松开自动保存，按 Esc 取消。方向按钮每次微调 8 个逻辑像素。",
     );
@@ -879,6 +854,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             if msg == WM_LBUTTONDOWN {
                 pages::press(h, x, y);
             } else {
+                island::resident::motion(h, x);
                 pages::motion(h, y);
             }
         }
@@ -925,6 +901,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 if pages::release_action(h, x, y) {
                     return 0;
                 }
+                island::resident::motion(h, x);
                 pages::motion(h, y);
                 if pages::finish(h, (176..694).contains(&x) && (65..469).contains(&y)) {
                     return 0;
@@ -936,10 +913,18 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 return 0;
             }
             if TAB.get() == 8 {
+                if let Some(tab) = pages::settings_at(x, y) {
+                    TAB.set(tab);
+                }
+                island::resident::click(h, x, y);
+                if pages::power_hit(x, y) {
+                    settings::action(settings::HIDE_POWER);
+                }
                 InvalidateRect(h, null(), 0);
                 return 0;
             }
             match TAB.get() {
+                2 => focus::panel_click(x, y),
                 3 => clock_click(x, y - CLOCK_TOP),
                 7 => music_click(x, y),
                 6 => color_click(x, y),
@@ -1113,6 +1098,8 @@ pub unsafe fn test() {
     island::collapse(settings::ROOT.get());
     TAB.set(8);
     pages::smoke_reorder(WIN.get());
+    TAB.set(2);
+    focus::smoke(settings::ROOT.get());
     TAB.set(6);
     assert_eq!(theme::selected(Island), 0);
     for i in 0..theme::ALL.len() {

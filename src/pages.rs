@@ -5,31 +5,27 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture
 pub enum Page {
     Music,
     Focus,
-    Memory,
 }
 use Page::*;
-type Order = [Page; 3];
-const DEFAULT: Order = [Music, Focus, Memory];
+type Order = [Page; 2];
+const DEFAULT: Order = [Music, Focus];
 impl Page {
     fn key(self) -> &'static str {
         match self {
             Music => "music",
             Focus => "focus",
-            Memory => "memory",
         }
     }
     fn label(self) -> &'static str {
         match self {
             Music => "音乐",
             Focus => "专注",
-            Memory => "系统内存",
         }
     }
     fn enabled(self) -> bool {
         match self {
             Music => settings::music(),
-            Focus => END.get().is_some(),
-            Memory => settings::stats(),
+            Focus => settings::focus_enabled(),
         }
     }
 }
@@ -70,11 +66,15 @@ fn parse(text: &str) -> Order {
     result.try_into().unwrap_or(DEFAULT)
 }
 pub fn load() {
+    island::resident::load();
     if !settings::smoke() {
         if let Some(s) = path().and_then(|p| std::fs::read_to_string(p).ok()) {
             ORDER.set(parse(&s));
         }
     }
+}
+pub fn select_focus() {
+    SELECTED.set(Some(Focus));
 }
 pub fn select_music() {
     SELECTED.set(Some(Music));
@@ -167,24 +167,26 @@ fn reordered(mut order: Order, drag: Drag) -> Order {
     }
     order
 }
-const TOP: i32 = 113;
+const TOP: i32 = 321;
+const POWER_TOP: i32 = 239;
 const ROW: i32 = 74;
 pub unsafe fn paint(g: &island::Canvas) {
     let drag = DRAG.get();
     let order = ORDER.get();
     let shown = drag.map_or(order, |d| reordered(order, d));
+    island::resident::panel(g);
     g.text(
-        204,
-        64,
-        465,
-        34,
-        13,
-        0x61544b,
+        202,
+        291,
+        460,
+        29,
+        12,
+        0x706359,
         false,
-        "拖动卡片调整翻页顺序，使用右侧按钮管理各页。",
+        "功能页面    ·    上下拖动卡片调整翻页顺序",
     );
     // Draw the dragged card last, above its neighbours, preserving the grab point.
-    let mut indices = [0, 1, 2];
+    let mut indices = [0, 1];
     if let Some(d) = drag {
         indices[d.to..].rotate_left(1);
     }
@@ -222,49 +224,42 @@ pub unsafe fn paint(g: &island::Canvas) {
         } else {
             "—".into()
         };
-        g.text(244, y, 40, 65, 16, color, true, &number);
-        g.text(297, y + 7, 206, 26, 15, 0x37281d, false, p.label());
+        g.text(244, y, 40, 65, 13, color, true, &number);
+        g.text(285, y + 7, 206, 26, 14, 0x37281d, false, p.label());
         let desc = match p {
             Music => "显示播放控制和同步歌词",
-            Focus => "计时期间显示专注页，时长 25 分钟",
-            Memory => "显示系统内存使用情况",
+            Focus => "番茄钟与休息计时",
         };
-        g.text(297, y + 32, 260, 24, 12, 0x61544b, false, desc);
+        g.text(285, y + 32, 260, 24, 12, 0x61544b, false, desc);
         if moving {
             g.text(557, y, 98, 65, 13, color, true, "松开保存");
-        } else if p == Focus {
-            g.box_(575, y + 17, 80, 31, 9, 0xf8efe6);
-            g.text(
-                575,
-                y + 17,
-                80,
-                31,
-                13,
-                0xc45918,
-                true,
-                if p.enabled() { "停止" } else { "开始" },
-            );
         } else {
-            panel::switch(g, 611, y + 21, p.enabled());
+            g.text(528, y, 70, 65, 13, 0x61544b, true, "设置 ›");
+            panel::switch(g, y + 32, p.enabled());
         }
     }
-    g.text(
-        204,
-        344,
-        462,
-        32,
-        13,
-        0x61544b,
-        false,
-        "日期和时间固定在顶栏。未启用的页面保留排序。按 Esc 取消拖动。",
-    );
+}
+pub fn power_hit(x: i32, y: i32) -> bool {
+    (198..672).contains(&x) && (POWER_TOP..POWER_TOP + 50).contains(&y)
+}
+pub fn settings_at(x: i32, y: i32) -> Option<usize> {
+    if !(528..598).contains(&x) || y < TOP || !(10..55).contains(&((y - TOP) % ROW)) {
+        return None;
+    }
+    ORDER
+        .get()
+        .get(((y - TOP) / ROW) as usize)
+        .map(|p| match p {
+            Music => 7,
+            Focus => 2,
+        })
 }
 fn action_at(x: i32, y: i32) -> Option<Page> {
     if y < TOP {
         return None;
     }
     let p = *ORDER.get().get(((y - TOP) / ROW) as usize)?;
-    let left = if p == Focus { 570 } else { 600 };
+    let left = 600;
     ((left..664).contains(&x) && (10..55).contains(&((y - TOP) % ROW))).then_some(p)
 }
 pub unsafe fn release_action(h: HWND, x: i32, y: i32) -> bool {
@@ -277,14 +272,16 @@ pub unsafe fn release_action(h: HWND, x: i32, y: i32) -> bool {
     if action_at(x, y) == Some(page) {
         settings::action(match page {
             Music => 1024,
-            Memory => 4,
-            Focus => 23,
+            Focus => settings::FOCUS,
         });
         InvalidateRect(h, null(), 0);
     }
     true
 }
 pub unsafe fn press(h: HWND, x: i32, y: i32) {
+    if island::resident::press(h, x, y) {
+        return;
+    }
     if let Some(p) = action_at(x, y) {
         SetCapture(h);
         if GetCapture() == h {
@@ -292,7 +289,7 @@ pub unsafe fn press(h: HWND, x: i32, y: i32) {
         }
         return;
     }
-    if x >= 565 {
+    if x >= 528 {
         return;
     }
     if !(198..672).contains(&x)
@@ -325,6 +322,9 @@ pub unsafe fn motion(h: HWND, y: i32) {
     }
 }
 pub unsafe fn finish(h: HWND, commit: bool) -> bool {
+    if island::resident::finish(h, commit) {
+        return true;
+    }
     if PRESSED.take().is_some() {
         if GetCapture() == h {
             ReleaseCapture();
@@ -361,23 +361,23 @@ pub unsafe fn finish(h: HWND, commit: bool) -> bool {
 }
 #[test]
 fn order_and_visibility() {
-    assert_eq!(parse("date date unknown focus"), [Focus, Music, Memory]);
+    assert_eq!(parse("memory date focus memory"), [Focus, Music]);
     let order = reordered(
         DEFAULT,
         Drag {
             from: 0,
-            to: 2,
+            to: 1,
             offset: 0,
             y: 0,
         },
     );
-    assert_eq!(order, [Focus, Memory, Music]);
+    assert_eq!(order, [Focus, Music]);
     assert_eq!(parse(&order.map(Page::key).join(" ")), order);
     assert_eq!(
         reordered(
             order,
             Drag {
-                from: 2,
+                from: 1,
                 to: 0,
                 offset: 0,
                 y: 0
@@ -404,10 +404,22 @@ pub unsafe fn smoke_reorder(h: HWND) {
         }
         SendMessageW(h, WM_LBUTTONUP, 0, point(to));
     };
-    drag(0, 2, true);
+    let scale = |n: i32| (n * GetDpiForWindow(h) as i32 / 96) as isize;
+    island::resident::smoke(h);
+    let toggle = (scale(POWER_TOP + 32) << 16) | scale(638);
+    assert!(settings::show_power());
+    for expected in [false, true] {
+        SendMessageW(h, WM_LBUTTONDOWN, 1, toggle);
+        SendMessageW(h, WM_LBUTTONUP, 0, toggle);
+        assert_eq!(settings::show_power(), expected);
+        assert_eq!(ORDER.get(), DEFAULT);
+    }
+    drag(0, 1, true);
     assert_eq!(ORDER.get(), DEFAULT);
-    drag(0, 2, false);
-    assert_eq!(ORDER.get(), [Focus, Memory, Music]);
+    drag(0, 1, false);
+    assert_eq!(ORDER.get(), [Focus, Music]);
+    assert_eq!(settings_at(555, TOP + 32), Some(2));
+    assert_eq!(settings_at(555, TOP + ROW + 32), Some(7));
     for (index, p) in ORDER.get().iter().enumerate() {
         let y = TOP + ROW * index as i32 + 32;
         let before = p.enabled();
@@ -418,14 +430,14 @@ pub unsafe fn smoke_reorder(h: HWND) {
             assert_eq!(p.enabled(), expected);
         }
     }
-    assert_eq!(ORDER.get(), [Focus, Memory, Music]);
-    settings::action(4);
-    assert_eq!(active(), [Memory, Music]);
+    assert_eq!(ORDER.get(), [Focus, Music]);
+    settings::action(settings::FOCUS);
+    assert_eq!(active(), [Focus, Music]);
     settings::action(1024);
-    assert_eq!(active(), [Memory]);
+    assert_eq!(active(), [Focus]);
     settings::action(1024);
-    assert_eq!(active(), [Memory, Music]);
-    settings::action(4);
-    drag(2, 0, false);
+    assert_eq!(active(), [Focus, Music]);
+    settings::action(settings::FOCUS);
+    drag(1, 0, false);
     assert_eq!(ORDER.get(), DEFAULT);
 }

@@ -1,6 +1,5 @@
 use super::*;
 use media::{Command, Track};
-use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 const VOLUME_X: i32 = 367;
 const BUTTON_Y: i32 = 118;
@@ -160,8 +159,7 @@ unsafe fn strong(g: &Canvas, x: i32, y: i32, w: i32, size: i32, color: u32, text
 }
 unsafe fn header_info(g: &Canvas, x: i32, date: &str, time: &str) {
     let c = palette();
-    let mut power: SYSTEM_POWER_STATUS = zeroed();
-    if GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 1 {
+    if resident::battery().is_some_and(|p| p.ac) {
         let green = if c.text & 255 < 128 {
             0x399c0c
         } else {

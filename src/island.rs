@@ -1,5 +1,6 @@
 use super::*;
 pub(crate) mod music;
+pub(crate) mod resident;
 use placement::Edge;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 #[derive(Clone, Copy)]
@@ -266,13 +267,16 @@ unsafe fn resize(h: HWND) {
     InvalidateRect(h, null(), 0);
 }
 pub unsafe fn open_music(h: HWND) {
+    pages::select_music();
+    open_page(h);
+}
+pub unsafe fn open_page(h: HWND) {
     if IsWindowVisible(h) == 0 {
         settings::action(1);
     }
     if IsWindowVisible(h) == 0 {
         return;
     }
-    pages::select_music();
     OPEN_UNTIL.set(Some(Instant::now() + Duration::from_secs(5)));
     EXPANDED.set(true);
     FRAME.set(STEPS);
@@ -737,7 +741,7 @@ pub unsafe fn animate_eyes(h: HWND) {
         settings::expression(),
         hover,
         music,
-        END.get().is_some(),
+        focus::running(),
         idle,
         age,
     );
@@ -1263,6 +1267,12 @@ pub unsafe fn paint(h: HWND) {
             EYES.set(Some(Gaze::new(Instant::now())));
             SetTimer(h, 8, 16, None);
         }
+    }
+    if !expanded {
+        resident::draw(&g, x, y, &time, &date, lunar_text, mode, playing);
+        return;
+    }
+    if show_eyes() {
         draw_eyes(&g, x, y, EYES.get().unwrap());
     } else if let Some(song) = &track {
         artwork(&g, x + 12, y + 6, 22, song);
@@ -1284,95 +1294,6 @@ pub unsafe fn paint(h: HWND) {
         let center = width / 2;
         g.text(center - 105, 0, 96, BAR, 13, colors.muted, true, &date);
         g.text(center - 7, 0, 115, BAR, 15, colors.text, true, &time);
-    } else if side() {
-        let l = x + 23 - SIDE / 2;
-        let (period, digits) = time.split_once(' ').unwrap_or(("", &time));
-        let mut rows = Vec::new();
-        if !period.is_empty() {
-            rows.push((period.to_owned(), 11));
-        }
-        for (i, part) in digits.split(':').enumerate() {
-            rows.push((part.to_owned(), if i == 2 { 12 } else { 16 }));
-        }
-        let divider = rows.len();
-        if mode >= 2 {
-            rows.push((format!("{}/{}", t.wMonth, t.wDay), 11));
-            if mode == 2 {
-                rows.push((format!("周{weekday}"), 11));
-            }
-        }
-        if mode == 1 || mode == 3 {
-            if let Some((month, day)) = lunar_text.split_once('月') {
-                rows.push((
-                    format!("{month}月"),
-                    if month.chars().count() > 1 { 10 } else { 11 },
-                ));
-                rows.push((day.to_owned(), 11));
-            }
-        }
-        let step = if rows.len() >= 7 { 14 } else { 16 };
-        let mut top = 35 + (104 - step * rows.len() as i32) / 2;
-        for (i, (label, size)) in rows.iter().enumerate() {
-            if i == divider {
-                g.box_(l + 10, top + 1, 16, 1, 0, colors.edge);
-                top += 4;
-            }
-            g.text(
-                l,
-                top,
-                SIDE,
-                step,
-                *size,
-                if *size == 16 {
-                    colors.text
-                } else {
-                    colors.muted
-                },
-                true,
-                label,
-            );
-            top += step;
-        }
-        if playing {
-            music::bars(&g, l + 18, 145, true);
-        } else if END.get().is_some() {
-            g.box_(l + 14, 140, 8, 3, 1, colors.accent);
-        }
-    } else {
-        if playing {
-            music::bars(&g, x + SMALL - 19, y + 17, true);
-            if mode == 0 {
-                g.text(x + 40, y, 169, BAR, 14, colors.text, true, &time);
-            } else {
-                let d = if mode == 1 { lunar_text } else { &date };
-                if mode == 3 {
-                    g.text(x + 39, y + 2, 77, 15, 11, colors.muted, true, d);
-                    g.text(x + 39, y + 17, 77, 15, 11, colors.muted, true, lunar_text);
-                } else {
-                    g.text(x + 39, y, 77, BAR, 11, colors.muted, true, d);
-                }
-                g.text(x + 115, y, 98, BAR, 13, colors.text, true, &time);
-            }
-        } else if mode == 0 {
-            g.text(x + 40, y, 190, BAR, 15, colors.text, true, &time);
-        } else {
-            match mode {
-                1 => g.text(x + 40, y, 81, BAR, 12, colors.muted, true, lunar_text),
-                2 => g.text(x + 40, y, 81, BAR, 11, colors.muted, true, &date),
-                _ => {
-                    g.text(x + 40, y + 2, 81, 15, 11, colors.muted, true, &date);
-                    g.text(x + 40, y + 17, 81, 15, 11, colors.muted, true, lunar_text);
-                }
-            }
-            g.text(x + 121, y, 114, BAR, 15, colors.text, true, &time);
-        }
-        if let Some(end) = END.get() {
-            let n = end.saturating_duration_since(Instant::now()).as_secs();
-            g.box_(x + 50, y + 31, (128 * n / 1500) as i32, 2, 1, colors.accent);
-        }
-    }
-    if !expanded {
-        return;
     }
     let Some(page) = pages::current() else {
         return;
@@ -1383,38 +1304,7 @@ pub unsafe fn paint(h: HWND) {
         music::bars(&g, left + 367, 17, song.playing);
     }
     pages::nav(&g, left, top, page);
-    let info = |title: &str, detail: &str| {
-        g.text(
-            left + 35,
-            top + 9,
-            LARGE - 70,
-            46,
-            25,
-            colors.text,
-            true,
-            title,
-        );
-        g.text(
-            left + 35,
-            top + 58,
-            LARGE - 70,
-            29,
-            14,
-            colors.muted,
-            true,
-            detail,
-        );
-    };
-    match page {
-        pages::Page::Music => unreachable!(),
-        pages::Page::Focus => {
-            let remaining = END.get().map_or(0, |end| {
-                end.saturating_duration_since(Instant::now()).as_secs()
-            });
-            info(&elapsed(remaining as i64), "专注剩余时间");
-        }
-        pages::Page::Memory => info(&settings::memory(), "系统内存使用率"),
-    }
+    focus::draw(&g, left, top, colors.text, colors.muted, colors.accent);
 }
 pub unsafe fn wheel(h: HWND, delta: i16, horizontal: bool) {
     if music::wheel(h, delta, horizontal) {
@@ -1440,6 +1330,8 @@ pub unsafe fn click(h: HWND, l: isize) {
     }
     if pages::current() == Some(pages::Page::Music) {
         music::click(h, x, y);
+    } else if pages::current() == Some(pages::Page::Focus) {
+        focus::click(h, x, y - BAR);
     }
 }
 pub unsafe fn test(h: HWND) {
@@ -1454,7 +1346,7 @@ pub unsafe fn test(h: HWND) {
     collapse(h);
     settings::action(1024);
     assert_eq!(pages::current(), Some(pages::Page::Music));
-    settings::action(4);
+    settings::action(settings::FOCUS);
     let initial = theme::body();
     for (edge, size) in placement::EDGES.into_iter().zip([80, 140, 95, 125]) {
         theme::apply(
@@ -1522,18 +1414,18 @@ pub unsafe fn test(h: HWND) {
             SendMessageW(h, WM_LBUTTONUP, 0, dp(cx + x) | (dp(cy + 49) << 16));
         };
         arrow(LARGE - 17);
-        assert_eq!(pages::current(), Some(pages::Page::Memory));
+        assert_eq!(pages::current(), Some(pages::Page::Focus));
         UpdateWindow(h);
         arrow(17);
         assert_eq!(pages::current(), Some(pages::Page::Music));
         wheel(h, -120, false);
-        assert_eq!(pages::current(), Some(pages::Page::Memory));
+        assert_eq!(pages::current(), Some(pages::Page::Focus));
         pages::reset();
         collapse(h);
     }
     theme::apply(initial, false);
     placement::dock(Edge::Top);
-    settings::action(4);
+    settings::action(settings::FOCUS);
     settings::action(512);
     assert!(!settings::eyes());
     UpdateWindow(h);
@@ -1546,7 +1438,7 @@ pub unsafe fn test(h: HWND) {
     resize(h);
     UpdateWindow(h);
     theme::select(theme::Target::Island, 2);
-    settings::action(4);
+    settings::action(settings::FOCUS);
     pages::select_music();
     SendMessageW(h, WM_PAINT, 0, 0);
     assert!(!music::dragging());
@@ -1588,7 +1480,7 @@ pub unsafe fn test(h: HWND) {
     assert!(!lyrics::enabled(122));
     collapse(h);
     SendMessageW(h, WM_PAINT, 0, 0);
-    settings::action(4);
+    settings::action(settings::FOCUS);
     theme::select(theme::Target::Island, 0);
     media::preview(false);
     lyrics::sync(h);

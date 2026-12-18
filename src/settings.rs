@@ -3,7 +3,8 @@ const TRAY: u32 = WM_APP + 42;
 const ISLAND: u16 = 1;
 const BOTTOM: u16 = 2;
 const ISLAND_DEFAULTS_SET: u16 = 4096;
-const MEMORY: u16 = 4;
+pub const HIDE_POWER: u16 = 2048;
+pub const FOCUS: u16 = 64;
 const PANEL: u16 = 8;
 const GRID_PREFERENCE_SET: u16 = 16;
 thread_local! {
@@ -32,19 +33,11 @@ fn flag(bit: u16) -> bool {
 pub fn bottom() -> bool {
     placement::current().edge == placement::Edge::Bottom
 }
-pub fn stats() -> bool {
-    flag(MEMORY)
+pub fn show_power() -> bool {
+    !flag(HIDE_POWER)
 }
-pub fn memory() -> String {
-    unsafe {
-        use windows_sys::Win32::System::SystemInformation::*;
-        let mut info: MEMORYSTATUSEX = zeroed();
-        info.dwLength = std::mem::size_of_val(&info) as u32;
-        if GlobalMemoryStatusEx(&mut info) != 0 {
-            return format!("RAM {}%", info.dwMemoryLoad);
-        }
-        "GlowDesk".into()
-    }
+pub fn focus_enabled() -> bool {
+    flag(FOCUS)
 }
 unsafe fn tray(h: HWND, action: u32) -> bool {
     let mut n: NOTIFYICONDATAW = zeroed();
@@ -101,6 +94,7 @@ pub unsafe fn init(h: HWND) {
     }
     clock::load();
     pages::load();
+    focus::load();
     placement::load(flag(BOTTOM));
     place(h);
     SetTimer(h, 5, 1000, None);
@@ -140,7 +134,7 @@ pub unsafe fn handle(h: HWND, m: u32, w: usize, l: isize) -> bool {
         }
         WM_TIMER if w == 4 => {
             KillTimer(h, 4);
-            CONFIG.set(ISLAND | MEMORY);
+            CONFIG.set(ISLAND);
             ShowWindow(h, SW_SHOWNOACTIVATE);
             assert_ne!(IsWindowVisible(h), 0);
             true
@@ -213,19 +207,10 @@ pub unsafe fn action(c: u16) {
             }
         }
         22 => placement::dock(placement::current().edge),
-        23 => {
-            END.set(if END.get().is_some() {
-                None
-            } else {
-                Some(Instant::now() + Duration::from_secs(1500))
-            });
-            island::pages_changed(h);
-            InvalidateRect(h, null(), 0);
-        }
         24 => {
             DestroyWindow(h);
         }
-        bit @ (ISLAND | MEMORY | PANEL | 32 | 256 | 512 | 1024) => {
+        bit @ (ISLAND | FOCUS | PANEL | 32 | 256 | 512 | 1024 | HIDE_POWER) => {
             if bit == ISLAND && !READY.get() {
                 notice(h, "托盘暂不可用，已保留灵动岛入口。");
                 return;
@@ -236,7 +221,10 @@ pub unsafe fn action(c: u16) {
                 return;
             }
             CONFIG.set(next);
-            if bit == 1024 || bit == MEMORY {
+            if bit == FOCUS && !focus_enabled() {
+                focus::reset();
+            }
+            if bit == 1024 || bit == FOCUS {
                 pages::reset();
                 island::pages_changed(h);
             }
