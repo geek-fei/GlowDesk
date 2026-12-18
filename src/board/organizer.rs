@@ -1,7 +1,7 @@
 use super::*;
 use std::{fs, os::windows::fs::MetadataExt};
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
-const MENU: [(usize, &str, u16); 12] = [
+pub(super) const MENU: [(usize, &str, u16); 12] = [
     (8, "重命名格子(M)", 0xe70f),
     (7, "新建格子", 0xe710),
     (14, "解散该格子", 0xe711),
@@ -162,7 +162,7 @@ fn data(name: &str) -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("manual-0.txt"))
         .with_file_name(name)
 }
-fn common() -> Option<usize> {
+pub(super) fn common() -> Option<usize> {
     (0..count()).find(|&i| card(i).source.borrow().as_deref() == Some(std::path::Path::new("")))
 }
 fn history() -> HashMap<PathBuf, u64> {
@@ -232,6 +232,7 @@ pub(super) unsafe fn frequent(h: HWND) {
         }
     } else {
         mapped("我的常用", PathBuf::new());
+        desktop_menu::refresh_common();
     }
 }
 pub(super) unsafe fn mapping(h: HWND) {

@@ -7,6 +7,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 mod filter;
 use filter::visible;
+pub mod desktop_menu;
 pub mod organizer;
 use organizer::*;
 const HEADER: i32 = 44;
@@ -415,14 +416,16 @@ unsafe fn create(i: usize) {
 
     position(i, true);
 }
-pub unsafe fn show(raise: bool) {
+unsafe fn load_cards() {
     if count() == 0 {
         restore_cards();
         for i in 0..count() {
             create(i);
         }
     }
-
+}
+pub unsafe fn show(raise: bool) {
+    load_cards();
     for i in 0..count() {
         show_card(i, raise);
     }
@@ -1031,15 +1034,7 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
                 }
             }
         }
-        7 => add(),
         8 => panel::rename(i),
-        10 => panel::organizer(),
-        16 => mapping(h),
-        17 => frequent(h),
-        18 => organize(h),
-        19 | 20 => backup(h, id == 20),
-        21 => exit_board(),
-        11 => update::check(),
         15 => {
             if let Some(p) = file {
                 accept(i, vec![p])
@@ -1050,6 +1045,22 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
                 remove_item(h, i, c, p);
             }
         }
+        _ => organizer_action(h, id),
+    }
+}
+unsafe fn organizer_action(h: HWND, id: i32) {
+    if matches!(id, 7 | 16..=20) {
+        load_cards();
+    }
+    match id {
+        7 => add(),
+        10 => panel::organizer(),
+        16 => mapping(h),
+        17 => frequent(h),
+        18 => organize(h),
+        19 | 20 => backup(h, id == 20),
+        21 => exit_board(),
+        11 => update::check(),
         _ => {}
     }
 }
@@ -1372,6 +1383,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     0
 }
 pub unsafe fn test_panel() -> bool {
+    desktop_menu::test();
     assert_eq!(count(), 1);
     assert!(card(0).files.borrow().is_empty());
     assert_eq!(title(0), "我的文件");
@@ -1594,7 +1606,7 @@ pub unsafe fn test_panel() -> bool {
     std::fs::remove_file(extra).unwrap();
     open();
     assert_eq!(count(), 0);
-    add();
+    SendMessageW(settings::ROOT.get(), desktop_menu::MESSAGE, 7, 0);
     assert_eq!(count(), 1);
     assert_eq!(title(0), "新建格子");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
@@ -1922,6 +1934,7 @@ pub unsafe fn restore_all() {
 }
 unsafe fn dissolve(i: usize) {
     let c = card(i);
+    let was_common = common() == Some(i);
     if !return_contents(i) {
         return;
     }
@@ -1941,6 +1954,9 @@ unsafe fn dissolve(i: usize) {
     }
     DestroyWindow(c.hwnd.get());
     CARDS.with(|v| v.borrow_mut().remove(i));
+    if was_common {
+        desktop_menu::refresh_common();
+    }
     for j in i..count() {
         SetWindowLongPtrW(card(j).hwnd.get(), GWLP_USERDATA, (j + 1) as isize);
     }

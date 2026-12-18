@@ -103,6 +103,7 @@ pub unsafe fn init(h: HWND) {
     if flag(PANEL) || smoke() {
         board::show(false);
     }
+    board::desktop_menu::install(h);
     if smoke() && !std::env::args_os().any(|arg| arg == "--idle-test") {
         assert_ne!(logo(16), 0);
         assert_ne!(logo(32), 0);
@@ -121,6 +122,10 @@ pub unsafe fn handle(h: HWND, m: u32, w: usize, l: isize) -> bool {
         return true;
     }
     match m {
+        board::desktop_menu::MESSAGE => {
+            board::desktop_menu::dispatch(h, w);
+            true
+        }
         m if m == WM_APP + 92 => {
             board::organizer::desktop_click(w as i32, l as i32);
             true
@@ -149,6 +154,7 @@ pub unsafe fn handle(h: HWND, m: u32, w: usize, l: isize) -> bool {
             true
         }
         WM_DESTROY => {
+            board::desktop_menu::uninstall();
             tray(h, NIM_DELETE);
             false
         }

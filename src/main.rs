@@ -161,6 +161,7 @@ fn main() {
     }
 
     unsafe {
+        let action = board::desktop_menu::argument();
         let lock = CreateMutexW(
             null(),
             0,
@@ -174,6 +175,12 @@ fn main() {
         if lock != 0 && GetLastError() == ERROR_ALREADY_EXISTS {
             if settings::smoke() {
                 std::process::exit(2)
+            }
+            if let Some(id) = action {
+                let owner = FindWindowW(wide(NAME).as_ptr(), wide(NAME).as_ptr());
+                if owner == 0 || PostMessageW(owner, board::desktop_menu::MESSAGE, id, 0) == 0 {
+                    notice(0, "无法连接正在运行的 GlowDesk，请重新启动后再试。");
+                }
             }
             return;
         }
@@ -207,6 +214,9 @@ fn main() {
         theme::init(h);
         SetTimer(h, 1, 1000, None);
         settings::init(h);
+        if let Some(id) = action {
+            PostMessageW(h, board::desktop_menu::MESSAGE, id, 0);
+        }
         if settings::smoke() {
             SetTimer(h, 2, 3000, None);
         }
