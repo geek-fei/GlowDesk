@@ -1,5 +1,9 @@
 use super::*;
 use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{cell::RefCell, io::Read, sync::mpsc};
 
 type Lines = Vec<(i64, String)>;
@@ -19,6 +23,8 @@ struct Display {
     delay: u32,
     pending: Option<mpsc::Receiver<Lines>>,
     retry: Option<Instant>,
+    retried_online: bool,
+    cancelled: Arc<AtomicBool>,
 }
 thread_local! {
     static STATE:RefCell<Display>=RefCell::new(Display::default());
@@ -176,10 +182,62 @@ fn encode(s: &str) -> String {
     }
     out
 }
-fn candidate(song: &Song, rows: &[Value], qq: bool) -> Option<String> {
-    let title = normalize(&song.title);
-    let artist = normalize(&song.artist);
-    let mut best = None;
+// Remove player decorations only. A live, cover or remix tag identifies the recording.
+fn clean_title<'a>(title: &'a str, artist: &str) -> &'a str {
+    let mut t = title.trim();
+    for suffix in [
+        " - QQ音乐",
+        " - 网易云音乐",
+        " - YouTube",
+        " - YouTube Music",
+        " (Official Music Video)",
+        " (Official Audio)",
+        "【官方MV】",
+        " [Official Audio]",
+        " (Lyrics)",
+    ] {
+        if let Some(base) = t.strip_suffix(suffix) {
+            t = base.trim();
+        }
+    }
+    if !artist.trim().is_empty() {
+        if let Some((a, b)) = t.split_once(" - ") {
+            if normalize(a) == normalize(artist) {
+                t = b.trim()
+            } else if normalize(b) == normalize(artist) {
+                t = a.trim()
+            }
+        }
+    }
+    if t.is_empty() {
+        title
+    } else {
+        t
+    }
+}
+fn credits(s: &str) -> Vec<String> {
+    let mut names: Vec<_> = s
+        .to_lowercase()
+        .replace(" feat. ", "/")
+        .replace(" ft. ", "/")
+        .split(['、', '，', ',', '/', '&', '＆', ';', '；', '|'])
+        .map(normalize)
+        .filter(|x| !x.is_empty())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+fn compatible_artist(artist: &str, names: &[&str]) -> bool {
+    let key = normalize(artist);
+    !key.is_empty()
+        && (names.iter().any(|n| normalize(n) == key)
+            || normalize(&names.concat()) == key
+            || (!credits(artist).is_empty() && credits(artist) == credits(&names.join("/"))))
+}
+fn candidates(song: &Song, rows: &[Value], qq: bool) -> Vec<String> {
+    let title = normalize(clean_title(&song.title, &song.artist));
+    let mut matches = Vec::new();
     for row in rows {
         let (name, artists, duration, id) = if qq {
             (
@@ -203,32 +261,58 @@ fn candidate(song: &Song, rows: &[Value], qq: bool) -> Option<String> {
         else {
             continue;
         };
-        if title.is_empty() || artist.is_empty() || normalize(name.as_str().unwrap_or("")) != title
-        {
-            continue;
-        }
-        let credits: Vec<_> = artists
+        let names: Vec<_> = artists
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|a| a["name"].as_str().map(normalize))
+            .filter_map(|a| a["name"].as_str())
             .collect();
-        if !credits.contains(&artist) && credits.concat() != artist {
+        if title.is_empty() || normalize(name.as_str().unwrap_or_default()) != title {
+            continue;
+        }
+        let missing = song.artist.trim().is_empty();
+        if !missing && !compatible_artist(&song.artist, &names) {
             continue;
         }
         let delta = if song.duration > 0 {
-            (duration.unwrap_or_default() - song.duration as f64).abs()
+            let Some(seconds) = duration else { continue };
+            (seconds - song.duration as f64).abs()
         } else {
             0.
         };
-        if delta <= 6. && best.as_ref().is_none_or(|(d, _)| delta < *d) {
-            best = Some((delta, id));
+        if missing && (song.duration <= 0 || delta > 2. || names.is_empty()) {
+            continue;
+        }
+        if delta <= 6. {
+            matches.push((delta, id, credits(&names.join("/"))))
         }
     }
-    best.map(|(_, id)| id)
+    matches.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // With no artist metadata, don't guess between multiple performers.
+    if song.artist.trim().is_empty() && matches.windows(2).any(|w| w[0].2 != w[1].2) {
+        return vec![];
+    }
+    let mut ids = Vec::new();
+    for (_, id, _) in matches {
+        if !ids.contains(&id) {
+            ids.push(id)
+        }
+        if ids.len() == 3 {
+            break;
+        }
+    }
+    ids
 }
-fn provider(song: &Song, qq: bool) -> Option<Lines> {
-    let query = encode(&format!("{} {}", song.title, song.artist));
+fn synced(text: &str) -> Option<Lines> {
+    let lines = parse(text);
+    (!lines.is_empty()
+        && !lines
+            .iter()
+            .any(|(_, s)| s.contains("纯音乐，请欣赏") || s.contains("纯音乐，请您欣赏")))
+    .then_some(lines)
+}
+fn provider(song: &Song, qq: bool, query: &str, cancelled: &AtomicBool) -> Option<Lines> {
+    let query = encode(query);
     let (host, path) = if qq {
         (
             "c.y.qq.com",
@@ -241,6 +325,9 @@ fn provider(song: &Song, qq: bool) -> Option<Lines> {
         )
     };
     let json = |path: &str| -> Option<Value> {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let raw = unsafe { update::https_get(host, path) }?;
         serde_json::from_str(&raw).ok()
     };
@@ -252,38 +339,51 @@ fn provider(song: &Song, qq: bool) -> Option<Lines> {
             "/result/songs"
         })?
         .as_array()?;
-    let id = candidate(song, rows, qq)?;
-    let path = if qq {
-        format!("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={id}&format=json&nobase64=1")
-    } else {
-        format!("/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1")
-    };
-    let lyrics = json(&path)?;
-    let text = lyrics
-        .pointer(if qq { "/lyric" } else { "/lrc/lyric" })?
-        .as_str()?;
-    let rows = parse(
-        &text
-            .replace("&#39;", "'")
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&"),
-    );
-    (!rows.is_empty()).then_some(rows)
+    candidates(song, rows, qq).iter().find_map(|id| {
+        let path = if qq {
+            format!("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={id}&format=json&nobase64=1")
+        } else {
+            format!("/api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1")
+        };
+        let lyrics = json(&path)?;
+        let text = lyrics
+            .pointer(if qq { "/lyric" } else { "/lrc/lyric" })?
+            .as_str()?;
+        synced(
+            &text
+                .replace("&#39;", "'")
+                .replace("&quot;", "\"")
+                .replace("&amp;", "&"),
+        )
+    })
 }
-fn online(song: &Song) -> Option<Lines> {
-    if !song.online
-        || song.artist.trim().is_empty()
-        || song.title.len() > 300
-        || song.artist.len() > 300
-    {
+fn online(song: &Song, cancelled: &AtomicBool) -> Option<Lines> {
+    if !song.online || song.title.len() > 300 || song.artist.len() > 300 {
         return None;
     }
-    if let Some(lines) = provider(song, song.qq).or_else(|| provider(song, !song.qq)) {
-        return Some(lines);
+    let title = clean_title(&song.title, &song.artist);
+    let missing = song.artist.trim().is_empty();
+    if normalize(title).is_empty() || (missing && song.duration <= 0) {
+        return None;
+    }
+    let full = format!("{} {}", title, song.artist);
+    let mut queries = vec![full.trim()];
+    if !missing {
+        queries.push(title)
+    }
+    for query in queries {
+        for qq in [song.qq, !song.qq] {
+            if let Some(lines) = provider(song, qq, query, cancelled) {
+                return Some(lines);
+            }
+        }
+    }
+    if missing || cancelled.load(Ordering::Relaxed) {
+        return None;
     }
     let path = format!(
         "/api/search?track_name={}&artist_name={}",
-        encode(&song.title),
+        encode(title),
         encode(&song.artist)
     );
     let raw = unsafe { update::https_get("lrclib.net", &path) }?;
@@ -292,18 +392,18 @@ fn online(song: &Song) -> Option<Lines> {
         .iter()
         .filter_map(|row| {
             let delta = (row["duration"].as_f64()? - song.duration as f64).abs();
-            if (song.duration > 0 && delta > 4.)
-                || normalize(row["trackName"].as_str()?) != normalize(&song.title)
-                || normalize(row["artistName"].as_str()?) != normalize(&song.artist)
+            if (song.duration > 0 && delta > 6.)
+                || normalize(row["trackName"].as_str()?) != normalize(title)
+                || !compatible_artist(&song.artist, &[row["artistName"].as_str()?])
             {
                 return None;
             }
-            Some((delta as u64, row["syncedLyrics"].as_str()?))
+            Some((delta, synced(row["syncedLyrics"].as_str()?)?))
         })
-        .min_by_key(|r| r.0)
-        .map(|r| parse(r.1))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|r| r.1)
 }
-fn lookup(song: &Song) -> Lines {
+fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
     if let Some(p) = root() {
         let name = format!("{} - {}", song.artist, song.title);
         let safe: String = name
@@ -322,22 +422,29 @@ fn lookup(song: &Song) -> Lines {
     }
     if let Some(dir) = std::env::var_os("APPDATA") {
         let dir = PathBuf::from(dir).join("Daozai").join("lyrics");
-        for duration in [song.duration, song.duration + 1, song.duration - 1, 0] {
-            let key = format!(
-                "{}|{}|{}",
-                normalize(&song.title),
-                normalize(&song.artist),
-                duration
-            );
-            let hash = key.bytes().fold(0xcbf29ce484222325u64, |a, b| {
-                (a ^ u64::from(b)).wrapping_mul(0x100000001b3)
-            });
-            if let Some(rows) = local(dir.join(format!("{hash:016x}.lrc"))) {
-                return rows;
+        let mut titles = vec![normalize(&song.title)];
+        let clean = normalize(clean_title(&song.title, &song.artist));
+        if !titles.contains(&clean) {
+            titles.push(clean);
+        }
+        for title in titles {
+            for duration in [0, 1, -1, 2, -2, 3, -3]
+                .into_iter()
+                .filter_map(|d| song.duration.checked_add(d))
+                .filter(|d| *d > 0 && song.duration > 0)
+                .chain([0])
+            {
+                let key = format!("{}|{}|{}", title, normalize(&song.artist), duration);
+                let hash = key.bytes().fold(0xcbf29ce484222325u64, |a, b| {
+                    (a ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                });
+                if let Some(rows) = local(dir.join(format!("{hash:016x}.lrc"))) {
+                    return rows;
+                }
             }
         }
     }
-    online(song).unwrap_or_default()
+    online(song, cancelled).unwrap_or_default()
 }
 pub unsafe fn sync(h: HWND) {
     island::sync_strip(h);
@@ -361,16 +468,20 @@ pub unsafe fn sync(h: HWND) {
             return;
         }
         KillTimer(h, 9);
+        state.cancelled.store(true, Ordering::Relaxed);
+        let already_retried = retry && state.retried_online;
         *state = Display {
+            retried_online: retry,
             key: key.clone(),
             ..Default::default()
         };
         if let Some(mut song) = key {
-            if retry {
+            if already_retried {
                 song.online = false;
             }
             let (tx, rx) = mpsc::channel();
             state.pending = Some(rx);
+            let cancelled = state.cancelled.clone();
             let smoke = settings::smoke();
             std::thread::spawn(move || {
                 let rows = if smoke {
@@ -378,7 +489,7 @@ pub unsafe fn sync(h: HWND) {
                         "[00:00]窗边回响着熟悉的旋律\n[01:20]同步歌词测试\n[01:24]再听一遍这段旋律",
                     )
                 } else {
-                    lookup(&song)
+                    lookup(&song, &cancelled)
                 };
                 let _ = tx.send(rows);
             });
@@ -589,13 +700,16 @@ fn timing() {
 
 #[cfg(test)]
 pub fn check_local(t: &media::Track) {
-    let lines = lookup(&Song {
-        title: t.title.clone(),
-        artist: t.artist.clone(),
-        duration: t.duration,
-        qq: false,
-        online: false,
-    });
+    let lines = lookup(
+        &Song {
+            title: t.title.clone(),
+            artist: t.artist.clone(),
+            duration: t.duration,
+            qq: false,
+            online: false,
+        },
+        &AtomicBool::new(false),
+    );
     eprintln!(
         "local lines={}, active line={}, playing={}, timeline={}ms, duration={}s, rate={}",
         lines.len(),
@@ -617,7 +731,7 @@ fn public_example() {
         qq: false,
         online: true,
     };
-    assert!(online(&s).is_some_and(|lines| lines.len() > 5));
+    assert!(online(&s, &AtomicBool::new(false)).is_some_and(|lines| lines.len() > 5));
 }
 
 #[test]
@@ -631,12 +745,16 @@ fn match_providers() {
     };
     let rows = serde_json::json!([{"name":"测试","artists":[{"name":"歌手"}],"duration":220000,"id":3},{"name":"测试","ar":[{"name":"歌手"}],"dt":201000,"id":7}]);
     assert_eq!(
-        candidate(&s, rows.as_array().unwrap(), false).as_deref(),
+        candidates(&s, rows.as_array().unwrap(), false)
+            .first()
+            .map(String::as_str),
         Some("7")
     );
     let rows = serde_json::json!([{"songname":"测试","singer":[{"name":"其他"}],"interval":200,"songmid":"a"},{"songname":"测试","singer":[{"name":"歌手"}],"interval":200,"songmid":"abc123"}]);
     assert_eq!(
-        candidate(&s, rows.as_array().unwrap(), true).as_deref(),
+        candidates(&s, rows.as_array().unwrap(), true)
+            .first()
+            .map(String::as_str),
         Some("abc123")
     );
 }
@@ -648,4 +766,44 @@ fn compact_pages() {
     assert_eq!(phrase(text, 2200, 4000, 60), "七八九十");
     assert_eq!(phrase("abcdefghijkl", 2300, 4000, 60), "ghijkl");
     assert_eq!(phrase(text, 2200, 4000, 180), text);
+}
+
+#[test]
+fn recording_identity() {
+    let mut song = Song {
+        title: "样例 (Live) - QQ音乐".into(),
+        artist: "乙、甲".into(),
+        duration: 200,
+        qq: true,
+        online: true,
+    };
+    let rows = serde_json::json!([
+    {"songmid":"studio","songname":"样例","singer":[{"name":"甲"},{"name":"乙"}],"interval":200},
+    {"songmid":"second","songname":"样例（Live）","singer":[{"name":"甲"},{"name":"乙"}],"interval":202},
+    {"songmid":"first","songname":"样例 (Live)","singer":[{"name":"甲"},{"name":"乙"}],"interval":200},
+    {"songmid":"different","songname":"样例 (Live)","singer":[{"name":"丙"}],"interval":200}
+    ]);
+    let rows = rows.as_array().unwrap();
+    assert_eq!(candidates(&song, rows, true), ["first", "second"]);
+    song.artist.clear();
+    assert!(candidates(&song, rows, true).is_empty());
+    assert_eq!(candidates(&song, &rows[..3], true), ["first", "second"]);
+    song.duration = 0;
+    assert!(candidates(&song, rows, true).is_empty());
+    assert!(synced("[00:00]纯音乐，请欣赏").is_none());
+    assert!(synced("无时间戳").is_none());
+}
+
+#[test]
+#[ignore = "queries public song metadata on QQ Music"]
+fn qq_public_example() {
+    let song = Song {
+        title: "如水年华（烟嗓版） - QQ音乐".into(),
+        artist: "烟嗓船长".into(),
+        duration: 225,
+        qq: true,
+        online: true,
+    };
+    assert!(online(&song, &AtomicBool::new(true)).is_none());
+    assert!(online(&song, &AtomicBool::new(false)).is_some_and(|lines| lines.len() > 5));
 }

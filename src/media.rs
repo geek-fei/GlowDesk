@@ -187,7 +187,16 @@ fn read(manager: &Manager, cmd: Command) -> Result<Track> {
     let playing = info.PlaybackStatus()? == Status::Playing;
     let props = session.TryGetMediaPropertiesAsync()?.get()?;
     let title = props.Title()?.to_string_lossy();
-    let artist = props.Artist().unwrap_or_default().to_string_lossy();
+    let mut artist = props.Artist().unwrap_or_default().to_string_lossy();
+    if artist.trim().is_empty() {
+        let album = props.AlbumArtist().unwrap_or_default().to_string_lossy();
+        if !matches!(
+            album.trim().to_lowercase().as_str(),
+            "various artists" | "群星" | "未知歌手" | "unknown artist"
+        ) {
+            artist = album;
+        }
+    }
     let cover = current()
         .filter(|t| t.title == title && t.artist == artist)
         .and_then(|t| t.cover)
