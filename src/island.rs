@@ -322,11 +322,13 @@ pub unsafe fn place(h: HWND) {
     resize(h);
 }
 pub unsafe fn pages_changed(h: HWND) {
+    tooltip::clear(h);
     if FRAME.get() > 0 {
         resize(h);
     }
 }
 pub unsafe fn collapse(h: HWND) {
+    tooltip::clear(h);
     music::cancel(h);
     music::reset();
     OPEN_UNTIL.set(None);
@@ -343,6 +345,7 @@ pub unsafe fn hover(h: HWND) {
     }
 }
 pub unsafe fn press(h: HWND, l: isize) {
+    tooltip::clear(h);
     let local = POINT {
         x: l as i16 as i32,
         y: (l >> 16) as i16 as i32,
@@ -371,6 +374,7 @@ pub unsafe fn press(h: HWND, l: isize) {
     }
 }
 pub unsafe fn pointer(h: HWND) {
+    music::gear_hover(h);
     if music::motion(h) {
         return;
     }
@@ -523,6 +527,11 @@ pub unsafe fn poll(h: HWND) {
     let mut p = zeroed();
     GetCursorPos(&mut p);
     let inside = WindowFromPoint(p) == h;
+    if !inside {
+        tooltip::clear(h);
+    } else if FRAME.get() == STEPS && tooltip::active(h).is_some() {
+        music::gear_hover(h);
+    }
     if inside {
         OPEN_UNTIL.set(None);
     }
@@ -971,7 +980,7 @@ pub unsafe fn animate_skin(h: HWND) {
         InvalidateRect(h, null(), 0);
     }
 }
-fn blend(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn blend(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0., 1.);
     let mix = |i: u32| {
         let x = ((a >> i) & 255) as f32;
@@ -1345,6 +1354,7 @@ pub unsafe fn wheel(h: HWND, delta: i16, horizontal: bool) {
     }
 }
 pub unsafe fn click(h: HWND, l: isize) {
+    tooltip::clear(h);
     if music::release(h, l) || finish_drag(h, true) || FRAME.get() != STEPS {
         return;
     }
@@ -1353,7 +1363,7 @@ pub unsafe fn click(h: HWND, l: isize) {
     if pages::nav_click(h, x, y - BAR) {
         return;
     }
-    if settings::music() && (353..381).contains(&x) && y < 32 && media::current().is_some() {
+    if settings::music() && (353..380).contains(&x) && y < 32 && media::current().is_some() {
         pages::select_music();
         InvalidateRect(h, null(), 0);
         return;
@@ -1542,7 +1552,7 @@ pub unsafe fn drag_zone(h: HWND, p: POINT) -> bool {
     GetClientRect(h, &mut r);
     if FRAME.get() >= 9 && pages::current().is_some() {
         let x = p.x * 96 / dpi;
-        if (353..381).contains(&x) && settings::music() && media::current().is_some() {
+        if (353..380).contains(&x) && settings::music() && media::current().is_some() {
             return false;
         }
         if pages::current() == Some(pages::Page::Music) {

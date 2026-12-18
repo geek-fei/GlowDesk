@@ -99,6 +99,7 @@ pub unsafe fn init(h: HWND) {
     place(h);
     SetTimer(h, 5, 1000, None);
     attach(h);
+    board::organizer::init();
     if flag(PANEL) || smoke() {
         board::show(false);
     }
@@ -120,6 +121,10 @@ pub unsafe fn handle(h: HWND, m: u32, w: usize, l: isize) -> bool {
         return true;
     }
     match m {
+        m if m == WM_APP + 92 => {
+            board::organizer::desktop_click(w as i32, l as i32);
+            true
+        }
         TRAY => {
             match l as u32 {
                 WM_LBUTTONUP => board::open(),
@@ -162,6 +167,12 @@ pub unsafe fn settings(h: HWND) {
         MF_GRAYED,
     );
     item(menu, 27, "设置…", 0);
+    item(menu, 0, "", MF_SEPARATOR);
+    item(menu, 28, "新建格子", 0);
+    item(menu, 20, "显示全部格子", 0);
+    item(menu, 25, "隐藏全部格子", 0);
+    item(menu, 26, "重置格子布局", 0);
+    item(menu, 31, "全部还原到桌面…", 0);
     item(menu, 0, "", MF_SEPARATOR);
     item(menu, 24, "退出 GlowDesk", 0);
     let mut p = zeroed();

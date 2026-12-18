@@ -6,6 +6,7 @@ mod media;
 mod placement;
 mod surface;
 mod theme;
+mod tooltip;
 const MEDIA_READY: u32 = WM_APP + 71;
 mod pages;
 mod panel;

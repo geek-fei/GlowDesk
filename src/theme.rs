@@ -34,7 +34,7 @@ pub const BOARD: [Palette; 4] = [
     palette(
         "经典黑",
         [
-            0x000000, 0x111111, 0x343434, 0x303030, 0xffffff, 0xd9d9df, 0x8dccff,
+            0x09090b, 0x09090b, 0x252527, 0x303030, 0xffffff, 0xa5a5a5, 0x8dccff,
         ],
         255,
     ),
@@ -207,34 +207,7 @@ pub unsafe fn apply(b: Body, save: bool) {
 unsafe fn apply_surface(h: HWND) {
     let skin = selected(Target::Island);
 
-    // Optional Windows backdrop blur. Retain the translucent tint on older systems.
-    #[repr(C)]
-    struct Attribute {
-        kind: u32,
-        data: *const i32,
-        size: usize,
-    }
-    let user = GetModuleHandleW(wide("user32.dll").as_ptr());
-    if let Some(proc) = GetProcAddress(user, b"SetWindowCompositionAttribute\0".as_ptr()) {
-        let set: unsafe extern "system" fn(HWND, *const Attribute) -> i32 =
-            std::mem::transmute(proc);
-        let policy = [
-            if matches!(skin, 2 | 3 | LENS) {
-                3i32
-            } else {
-                0
-            },
-            0,
-            0,
-            0,
-        ];
-        let attr = Attribute {
-            kind: 19,
-            data: policy.as_ptr(),
-            size: std::mem::size_of_val(&policy),
-        };
-        set(h, &attr);
-    }
+    blur(h, matches!(skin, 2 | 3 | LENS));
     if matches!(skin, STARS | LENS | SEA) {
         SetTimer(h, 11, 33, None);
     } else {
@@ -293,4 +266,26 @@ fn independent_palettes() {
     assert_eq!(parse("8 2"), [DEFAULT, 2]);
     assert_eq!(parse("3 7"), [3, DEFAULT]);
     assert_eq!(parse(""), [DEFAULT; 2]);
+}
+
+pub unsafe fn blur(h: HWND, on: bool) {
+    // Optional Windows backdrop blur. Retain the translucent tint on older systems.
+    #[repr(C)]
+    struct Attribute {
+        kind: u32,
+        data: *const i32,
+        size: usize,
+    }
+    let user = GetModuleHandleW(wide("user32.dll").as_ptr());
+    if let Some(proc) = GetProcAddress(user, b"SetWindowCompositionAttribute\0".as_ptr()) {
+        let set: unsafe extern "system" fn(HWND, *const Attribute) -> i32 =
+            std::mem::transmute(proc);
+        let policy = [if on { 3i32 } else { 0 }, 0, 0, 0];
+        let attr = Attribute {
+            kind: 19,
+            data: policy.as_ptr(),
+            size: std::mem::size_of_val(&policy),
+        };
+        set(h, &attr);
+    }
 }

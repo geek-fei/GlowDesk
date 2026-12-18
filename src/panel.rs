@@ -16,13 +16,13 @@ thread_local! {
 const NAV: [(usize, i32, char, u32, &str); 10] = [
     (0, 36, '\u{e713}', 0xc36a32, "启动与显示"),
     (6, 71, '\u{e790}', 0x217ad3, "外观"),
-    (1, 136, '\u{e80a}', 0xb47613, "格子管理"),
-    (5, 201, '\u{e707}', 0xb87226, "位置"),
-    (8, 236, '\u{e8cb}', 0xa37428, "页面管理"),
-    (3, 271, '\u{e823}', 0x3970d6, "时间与日期"),
-    (4, 306, '\u{e899}', 0x7652d6, "眼睛表情"),
-    (7, 341, '\u{e8d6}', 0xa845bb, "音乐"),
-    (2, 376, '\u{e916}', 0x327ee8, "专注"),
+    (10, 136, '\u{e713}', 0x353535, "桌面整理"),
+    (5, 202, '\u{e707}', 0xb87226, "位置"),
+    (8, 238, '\u{e8cb}', 0xa37428, "页面管理"),
+    (3, 278, '\u{e823}', 0x3970d6, "时间与日期"),
+    (4, 310, '\u{e899}', 0x7652d6, "眼睛表情"),
+    (7, 342, '\u{e8d6}', 0xa845bb, "音乐"),
+    (2, 374, '\u{e916}', 0x327ee8, "专注"),
     (9, 430, '\u{e946}', 0x806b5f, "关于"),
 ];
 pub(super) fn extra() -> i32 {
@@ -82,21 +82,8 @@ fn rows(page: usize) -> &'static [Row] {
     match page {
         0 => &[
             (21, "登录时自动启动", "登录 Windows 后自动启动 GlowDesk"),
-            (8, "启动时显示桌面格子", "关闭后仍可从托盘显示格子"),
             (1, "显示灵动岛", "关闭后可从托盘打开设置恢复"),
             (256, "悬停展开卡片", "鼠标移入灵动岛时展开，移出时收起"),
-        ],
-        1 => &[
-            (28, "添加新格子", "创建一个空的桌面格子"),
-            (20, "显示全部格子", "将所有格子调到前面"),
-            (25, "隐藏全部格子", "仅本次隐藏，保留收纳的文件"),
-            (
-                32,
-                "对齐辅助线",
-                "移动和缩放时吸附，格子间距为 12 个逻辑像素",
-            ),
-            (26, "重置格子布局", "重新排列未锁定的格子，保留名称与内容"),
-            (31, "全部还原到桌面", "将所有格子收纳的文件移回桌面"),
         ],
         4 => &[
             (100, "自动切换", "悬停眨眼、听歌律动、专注凝视、空闲打盹"),
@@ -135,9 +122,7 @@ pub(super) unsafe fn action_button(g: &Canvas, cy: i32, label: &str) {
 type Section = (&'static str, i32, usize, i32);
 fn sections(tab: usize) -> &'static [Section] {
     match tab {
-        0 => &[("启动", 92, 2, 70), ("灵动岛", 282, 2, 70)],
-        1 if extra() >= 72 => &[("格子与显示", 88, 3, 65), ("布局与文件", 331, 3, 65)],
-        1 => &[("格子与显示", 84, 3, 55), ("布局与文件", 291, 3, 55)],
+        0 => &[("启动", 92, 1, 70), ("灵动岛", 210, 2, 70)],
         9 => &[("", 76, 2, 72)],
         _ => &[],
     }
@@ -172,13 +157,8 @@ unsafe fn grouped_page(g: &Canvas, tab: usize) {
         g.text(215, cy - 23, 345, 25, 14, 0x37281d, false, title);
         g.text(215, cy + 1, 345, 23, 12, 0x706359, false, desc);
         let action = match id {
-            20 => "显示",
-            25 => "隐藏",
-            26 => "重置",
-            28 => "添加",
             29 => "检测",
             30 => "打开",
-            31 => "全部还原",
             _ => {
                 switch(g, cy, settings::checked(id));
                 continue;
@@ -268,7 +248,7 @@ unsafe fn paint(h: HWND) {
     g.box_(0, 0, 697, 475 + extra(), 0, 0xf9f7f5);
     g.box_(0, 0, 176, 475 + extra(), 0, 0xf3efeb);
     g.box_(14, 419 + extra(), 148, 1, 0, 0xe1dcd6);
-    for (y, name) in [(12, "通用"), (112, "桌面格子"), (177, "灵动岛")] {
+    for (y, name) in [(12, "通用"), (112, "桌面格子"), (178, "灵动岛")] {
         g.text(19, y, 140, 20, 12, muted, false, name);
     }
     for (i, y, symbol, color, label) in nav_rows() {
@@ -302,6 +282,10 @@ unsafe fn paint(h: HWND) {
     }
     if let Some(item) = NAV.iter().find(|v| v.0 == tab) {
         g.text(204, 10, 470, 44, 20, ink, false, item.4);
+    }
+    if tab == 10 {
+        organizer_page(&g);
+        return;
     }
     if tab == 2 {
         focus::panel(&g);
@@ -991,6 +975,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 return 0;
             }
             match TAB.get() {
+                10 => {
+                    if (198..674).contains(&x) {
+                        for (bit, top, _) in organizer_rows() {
+                            if (top..top + row_height()).contains(&y) {
+                                board::organizer::toggle(h, bit);
+                                break;
+                            }
+                        }
+                    }
+                }
                 2 => focus::panel_click(x, y),
                 3 => clock_click(x, y - CLOCK_TOP),
                 7 => music_click(x, y),
@@ -1266,5 +1260,54 @@ fn appearance_spacing() {
         assert!(a.shape + 36 + 8 <= a.size - 16);
         assert!(a.size + 16 < a.switches);
         assert!(a.switches + 2 * a.row <= 472 + space - 12);
+    }
+}
+pub unsafe fn organizer() {
+    TAB.set(10);
+    open();
+}
+fn row_height() -> i32 {
+    53 + extra() / 5
+}
+fn organizer_rows() -> [(u8, i32, &'static str); 5] {
+    let h = row_height();
+    [
+        (0, 80, "开机自启动桌面整理功能"),
+        (4, 116 + h, "毛玻璃效果"),
+        (8, 116 + 2 * h, "格子收起时，鼠标悬停标题栏自动展开"),
+        (32, 116 + 3 * h, "移动和缩放时显示对齐辅助线并吸附"),
+        (16, 152 + 4 * h, "双击桌面空白处隐藏桌面图标"),
+    ]
+}
+unsafe fn organizer_page(g: &Canvas) {
+    let rows = organizer_rows();
+    let h = row_height();
+    g.box_(176, 0, 520, 475 + extra(), 0, 0xffffff);
+    g.text(198, 10, 470, 40, 17, 0x191919, false, "桌面整理");
+    for (index, n, title) in [
+        (0, 1, "开启设置"),
+        (1, 3, "格子设置"),
+        (4, 1, "桌面图标设置"),
+    ] {
+        let top = rows[index].1;
+        g.text(198, top - 31, 460, 27, 14, 0x908b89, false, title);
+        g.box_(198, top, 476, n * h, 15, 0xf6f6f6);
+        for j in 1..n {
+            g.box_(218, top + j * h, 434, 1, 0, 0xe5e5e5);
+        }
+    }
+    for (bit, y, label) in rows {
+        let on = board::organizer::active_setting(bit);
+        let cy = y + h / 2;
+        g.text(218, y, 394, h, 14, 0x191719, false, label);
+        g.box_(
+            611,
+            cy - 11,
+            43,
+            22,
+            11,
+            if on { 0x272426 } else { 0xcacaca },
+        );
+        g.box_(if on { 634 } else { 613 }, cy - 9, 18, 18, 9, 0xffffff);
     }
 }

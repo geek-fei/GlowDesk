@@ -178,7 +178,18 @@ unsafe fn header_info(g: &Canvas, x: i32, date: &str, time: &str) {
         &date.replace(" ", ""),
     );
     strong(g, x + 244, 10, 93, 11, c.text, time);
-    glyph(g, x + 393, 18, 13, 0xe713, c.muted);
+    let hot = tooltip::active(g.h).is_some();
+    if hot {
+        g.box_(x + 382, 7, 22, 22, 5, blend(c.surface, c.text, 0.28));
+    }
+    glyph(
+        g,
+        x + 393,
+        18,
+        13,
+        0xe713,
+        if hot { c.text } else { c.muted },
+    );
 }
 unsafe fn words(g: &Canvas, x: i32, t: &Track) {
     let c = palette();
@@ -511,8 +522,19 @@ pub(super) fn control(x: i32, y: i32) -> Option<Command> {
         _ => None,
     }
 }
+fn gear_at(x: i32, y: i32) -> bool {
+    (380..407).contains(&x) && (0..32).contains(&y)
+}
+pub(super) unsafe fn gear_hover(h: HWND) {
+    if active() && GetCapture() == 0 && cursor(h).is_some_and(|(x, y)| gear_at(x, y)) {
+        let dpi = body_dpi(h);
+        tooltip::hover(h, 393 * dpi / 96, 35 * dpi / 96, "设置");
+    } else {
+        tooltip::clear(h);
+    }
+}
 pub(super) unsafe fn click(h: HWND, x: i32, y: i32) {
-    if (380..407).contains(&x) && y < 32 {
+    if gear_at(x, y) {
         panel::open();
         return;
     }
@@ -549,4 +571,11 @@ fn music_states() {
     assert_eq!(fraction(Slider::Volume, 304), 0.5);
     assert_eq!(fraction(Slider::Seek, 132), 0.5);
     assert_eq!(wrap("一二三四五六七八九十"), ("一二三四五六七八九", "十"));
+}
+
+#[test]
+fn settings_hit_area() {
+    assert!(gear_at(393, 18));
+    assert!(!gear_at(379, 18));
+    assert!(!gear_at(393, 32));
 }

@@ -5,8 +5,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE,
 };
 
+mod filter;
+use filter::visible;
+pub mod organizer;
+use organizer::*;
 const HEADER: i32 = 44;
-const ROW: i32 = 74;
+const ROW: i32 = 80;
 const LIST_ROW: i32 = 32;
 const GRID_ICON: i32 = 30;
 const LIST_ICON: i32 = 18;
@@ -14,6 +18,8 @@ const CLASS: &str = "GlowDesk.Tile";
 #[derive(Default)]
 struct Card {
     locked: Cell<bool>,
+    source: RefCell<Option<PathBuf>>,
+    filter: Cell<usize>,
     slot: Cell<usize>,
     name: RefCell<String>,
     list: Cell<bool>,
@@ -26,6 +32,12 @@ struct Card {
     drag: RefCell<Option<(PathBuf, i32, i32)>>,
     dragging: Cell<bool>,
     hover: Cell<Option<usize>>,
+    inside: Cell<bool>,
+    grips: Cell<bool>,
+    preview: Cell<bool>,
+    entered: Cell<Option<Instant>>,
+    motion: Cell<Option<(Instant, i32, i32)>>,
+    origin: Cell<Option<(POINT, RECT)>>,
 }
 struct Icon(HICON);
 impl Drop for Icon {
@@ -65,9 +77,13 @@ fn restore_cards() {
         }
         let data = saved.unwrap_or_default();
         let mut lines = data.lines().skip(1);
-        let c = append(lines.next().unwrap_or("我的桌面").into());
+        let c = append(lines.next().unwrap_or("我的文件").into());
         c.slot.set(i);
         let view = lines.next().unwrap_or_default();
+        if let Some(source) = view.split_once('|').map(|v| v.1) {
+            c.source.replace(Some(source.into()));
+        }
+        let view = view.split('|').next().unwrap();
         c.list.set(view.starts_with("list"));
         c.locked.set(view.ends_with(":locked"));
         c.files.replace(
@@ -80,8 +96,8 @@ fn restore_cards() {
             sync(&c, st, files);
         }
     }
-    if count() == 0 {
-        append("我的桌面".into());
+    if count() == 0 && !option(DEFAULT_DISMISSED) {
+        append("我的文件".into());
     }
 }
 pub unsafe fn add() {
@@ -96,7 +112,7 @@ pub unsafe fn add() {
         remember(j);
     }
     let i = count();
-    append(format!("新格子 {}", i + 1));
+    append("新建格子".into());
     create(i);
     remember(i);
     show_card(i, false);
@@ -112,6 +128,10 @@ pub unsafe fn rename(i: usize, name: &str) {
     InvalidateRect(c.hwnd.get(), null(), 0);
 }
 fn sync(c: &Card, st: &Store, files: Vec<PathBuf>) {
+    if c.source.borrow().is_some() {
+        reload(c);
+        return;
+    }
     let mut entries = c.files.borrow_mut();
     entries.retain(|p| !st.owns(c.slot.get(), p) || files.contains(p));
     for path in files {
@@ -133,6 +153,10 @@ unsafe fn accept(i: usize, paths: Vec<PathBuf>) {
         warn(h, "个人桌面不可用，未移动文件。");
         return;
     };
+    if c.source.borrow().is_some() {
+        notice(h, "映射格子为只读，请在原文件夹中管理文件。");
+        return;
+    }
     let mut failures = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for p in paths {
@@ -186,8 +210,10 @@ unsafe fn dropped(i: usize, drop: HDROP) {
     DragFinish(drop);
     accept(i, paths);
 }
+// Reference artwork is measured in pixels at 125% Windows scaling.
+const DESIGN_DPI: i32 = 120;
 unsafe fn unit(h: HWND, n: i32) -> i32 {
-    n * GetDpiForWindow(h) as i32 / 96
+    (n * GetDpiForWindow(h) as i32 + n.signum() * DESIGN_DPI / 2) / DESIGN_DPI
 }
 unsafe fn work_area() -> RECT {
     let mut a = zeroed::<RECT>();
@@ -233,9 +259,17 @@ unsafe fn remember(i: usize) {
                 _ => "grid",
             }
         );
-        for p in c.files.borrow().iter() {
-            data.push_str(&p.to_string_lossy());
+        if let Some(source) = c.source.borrow().as_ref() {
+            data.pop();
+            data.push('|');
+            data.push_str(&source.to_string_lossy());
             data.push('\n');
+        }
+        if c.source.borrow().is_none() {
+            for p in c.files.borrow().iter() {
+                data.push_str(&p.to_string_lossy());
+                data.push('\n');
+            }
         }
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, data)
@@ -251,7 +285,7 @@ unsafe fn position(i: usize, restore: bool) {
     let h = c.hwnd.get();
     let a = work_area();
     let gap = unit(h, 12);
-    let w = unit(h, 390).min(a.right - a.left - 2 * gap);
+    let w = unit(h, 326).min(a.right - a.left - 2 * gap);
     let height = unit(h, 370)
         .min((a.bottom - a.top - 3 * gap) / 2)
         .max(unit(h, 140));
@@ -263,7 +297,11 @@ unsafe fn position(i: usize, restore: bool) {
         a.right - gap - w - col * (w + gap) - shift,
         a.top + gap + row * (height + gap) + shift,
         w,
-        height,
+        if restore && (i > 0 || option(DEFAULT_DISMISSED)) {
+            unit(h, 190).min(height)
+        } else {
+            height
+        },
         0,
     ];
     if restore {
@@ -278,12 +316,18 @@ unsafe fn position(i: usize, restore: bool) {
                 .collect();
             if v.len() == 5 && v.iter().all(|x| (-50000..50000).contains(x)) {
                 dims.copy_from_slice(&v);
+                let old = |v: i32| v * GetDpiForWindow(h) as i32 / 96;
+                if [old(326), old(390), 390].contains(&v[2]) {
+                    dims[0] += v[2] - w;
+                    dims[2] = w;
+                }
             }
         }
     }
     let [x, y, w, b, f] = dims;
     let w = w.max(unit(h, 254)).min(a.right - a.left);
     let b = b.max(unit(h, 134)).min(a.bottom - a.top);
+    stop_motion(&c);
     c.fold.set(f == 1);
     c.height.set(b);
     let height = if c.fold.get() { unit(h, HEADER) } else { b };
@@ -322,6 +366,9 @@ pub unsafe fn refresh() {
     for i in 0..count() {
         let c = card(i);
         let h = c.hwnd.get();
+        if h != 0 && IsWindowVisible(h) != 0 && c.source.borrow().is_some() && reload(&c) {
+            InvalidateRect(h, null(), 0);
+        }
         if h != 0 && c.hover.get().is_some() && WindowFromPoint(mouse) != h {
             c.hover.set(None);
             InvalidateRect(h, null(), 0);
@@ -364,6 +411,7 @@ unsafe fn create(i: usize) {
     DragAcceptFiles(h, 1);
     SetWindowLongPtrW(h, GWLP_USERDATA, (i + 1) as isize);
     card(i).hwnd.set(h);
+    theme::blur(h, option(BLUR));
 
     position(i, true);
 }
@@ -417,18 +465,74 @@ unsafe fn size(h: HWND) -> (i32, i32) {
     let mut r = zeroed();
     GetClientRect(h, &mut r);
     let dpi = GetDpiForWindow(h).max(1) as i32;
-    (r.right * 96 / dpi, r.bottom * 96 / dpi)
+    (r.right * DESIGN_DPI / dpi, r.bottom * DESIGN_DPI / dpi)
 }
 unsafe fn hit(h: HWND, c: &Card, x: i32, y: i32) -> Option<usize> {
     let (w, b) = size(h);
     let row = if c.list.get() { LIST_ROW } else { ROW };
-    let n = c.files.borrow().len();
+    let n = if c.filter.get() == 0 {
+        c.files.borrow().len()
+    } else {
+        visible(c).len()
+    };
     let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
     if x < 8 || x >= w - 8 || y < HEADER + 4 || y >= HEADER + 4 + rows * row {
         return None;
     }
     let idx = ((start + (y - HEADER - 4) / row) * cols + (x - 8) * cols / (w - 16)) as usize;
     (idx < n).then_some(idx)
+}
+// Composite at source resolution first so transparent edges blend into the actual background.
+unsafe fn smooth_icon(dc: HDC, x: i32, y: i32, size: i32, source: i32, draw: impl FnOnce(HDC)) {
+    let tmp = CreateCompatibleDC(dc);
+    let image = surface::Surface::new(tmp, source, source);
+    let old = SelectObject(tmp, image.bitmap);
+    StretchBlt(tmp, 0, 0, source, source, dc, x, y, size, size, SRCCOPY);
+    draw(tmp);
+    let mode = SetStretchBltMode(dc, HALFTONE);
+    let mut origin = zeroed();
+    SetBrushOrgEx(dc, 0, 0, &mut origin);
+    StretchBlt(dc, x, y, size, size, tmp, 0, 0, source, source, SRCCOPY);
+    SetBrushOrgEx(dc, origin.x, origin.y, null_mut());
+    SetStretchBltMode(dc, mode);
+    SelectObject(tmp, old);
+    DeleteDC(tmp);
+}
+unsafe fn symbol(dc: HDC, glyph: u16, px: i32, color: u32, side: i32) {
+    let font = CreateFontW(
+        -px,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        ANTIALIASED_QUALITY as u32,
+        0,
+        wide("Segoe MDL2 Assets").as_ptr(),
+    );
+    let old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, color);
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: side,
+        bottom: side,
+    };
+    DrawTextW(
+        dc,
+        &glyph,
+        1,
+        &mut r,
+        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+    );
+    SelectObject(dc, old);
+    DeleteObject(font);
 }
 unsafe fn shell_icon(p: &std::path::Path) -> Icon {
     let mut info: SHFILEINFOW = zeroed();
@@ -449,8 +553,54 @@ pub unsafe fn recolor() {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tool {
+    Fold,
+    Lock,
+    View,
+    Filter,
+    Menu,
+}
+fn tool_at(x: i32, y: i32, width: i32) -> Option<Tool> {
+    if !(0..HEADER).contains(&y) || !(0..width).contains(&x) {
+        return None;
+    }
+    if x < 33 {
+        Some(Tool::Fold)
+    } else if x < 59 {
+        Some(Tool::Lock)
+    } else {
+        match width - x {
+            1..=32 => Some(Tool::Menu),
+            33..=57 => Some(Tool::Filter),
+            58..=82 => Some(Tool::View),
+            _ => None,
+        }
+    }
+}
+impl Tool {
+    fn hint(self, c: &Card, width: i32) -> (i32, &'static str) {
+        match self {
+            Self::Fold => (20, if c.fold.get() { "展开" } else { "收起" }),
+            Self::Lock => (45, if c.locked.get() { "解锁" } else { "锁定" }),
+            Self::View => (
+                width - 69,
+                if c.list.get() {
+                    "图标视图"
+                } else {
+                    "列表视图"
+                },
+            ),
+            Self::Filter => (width - 45, "筛选"),
+            Self::Menu => (width - 19, "菜单"),
+        }
+    }
+}
 unsafe fn render(h: HWND, c: &Card) {
-    let colors = theme::board_palette();
+    let mut colors = theme::board_palette();
+    if option(BLUR) {
+        colors.alpha = 175;
+    }
     let mut r = zeroed();
     GetClientRect(h, &mut r);
     if r.right <= 0 || r.bottom <= 0 {
@@ -461,6 +611,12 @@ unsafe fn render(h: HWND, c: &Card) {
     let old = SelectObject(dc, surface.bitmap);
     let s = |v| unit(h, v);
     let (w, b) = size(h);
+    let expanded = r.bottom > unit(h, HEADER);
+    let b = if c.motion.get().is_some() {
+        c.height.get() * DESIGN_DPI / GetDpiForWindow(h) as i32
+    } else {
+        b
+    };
     let fill = |x, y, right, bottom, color| {
         let brush = CreateSolidBrush(color);
         FillRect(
@@ -478,27 +634,68 @@ unsafe fn render(h: HWND, c: &Card) {
     let rounded = |x, y, right, bottom, radius, color| {
         surface.rect(s(x), s(y), s(right), s(bottom), s(radius), color);
     };
-    fill(0, 0, w + 2, b + 2, colors.surface);
-    fill(
-        0,
-        0,
-        w + 2,
-        if c.fold.get() { b + 2 } else { HEADER },
-        colors.header,
-    );
-    // Keep the hit target wide while drawing a small outline lock.
-    let locked = c.locked.get();
-    let col = if locked { colors.accent } else { colors.muted };
-    let x = if locked { 17 } else { 21 };
-    rounded(x, 14, x + 8, 25, 4, col);
-    rounded(x + 1, 15, x + 7, 24, 3, colors.header);
-    fill(14, 19, 30, 25, colors.header);
-    rounded(15, 19, 27, 29, 3, col);
-    rounded(16, 20, 26, 28, 2, colors.header);
-    rounded(20, 22, 22, 26, 1, col);
+    fill(0, 0, w + 2, b + 2, colors.edge);
+    surface.rect(1, 1, r.right - 1, r.bottom - 1, s(15) - 1, colors.header);
+    if expanded {
+        surface.rect(
+            1,
+            s(HEADER),
+            r.right - 1,
+            r.bottom - 1,
+            s(15) - 1,
+            colors.surface,
+        );
+        surface.rect(1, s(HEADER), r.right - 1, s(HEADER + 15), 0, colors.surface);
+    }
+    let tools =
+        (c.inside.get() && !c.grips.get()) || (!c.fold.get() && !c.files.borrow().is_empty());
+    if tools {
+        let col = colors.muted;
+        let hot = tooltip::active(h);
+        if let Some(cx) = hot {
+            surface.rect(
+                cx - s(10),
+                s(12),
+                cx + s(10),
+                s(32),
+                s(3),
+                island::blend(colors.header, colors.text, 0.34),
+            );
+        }
+        surface.chevron(s(20), s(22), s(5), c.fold.get(), colors.text);
+        let side = s(20);
+        for (cx, glyph, color) in [
+            (45, if c.locked.get() { 0xe72e } else { 0xe785 }, col),
+            (w - 69, if c.list.get() { 0xe80a } else { 0xe8fd }, col),
+            (
+                w - 45,
+                0xe71c,
+                if c.filter.get() == 0 {
+                    col
+                } else {
+                    colors.accent
+                },
+            ),
+            (w - 19, 0xe700, col),
+        ] {
+            smooth_icon(dc, s(cx) - side / 2, s(22) - side / 2, side, 80, |tmp| {
+                symbol(
+                    tmp,
+                    glyph,
+                    56,
+                    if hot == Some(s(cx)) {
+                        colors.text
+                    } else {
+                        color
+                    },
+                    80,
+                )
+            });
+        }
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let text = |x, y, x2, y2, color, t: &str, flags| {
-        let title = x == 40 && y == 0;
+        let title = y == 0;
         surface.label(
             RECT {
                 left: s(x),
@@ -506,53 +703,88 @@ unsafe fn render(h: HWND, c: &Card) {
                 right: s(x2),
                 bottom: s(y2),
             },
-            s(if title { 14 } else { 12 }),
-            if title { 600 } else { 400 },
+            s(if title { 17 } else { 14 }),
+            400,
             color,
             t,
             flags,
         );
     };
     let center = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
-    let files = c.files.borrow().clone();
+    let files = visible(c);
     let n = files.len();
-    let badge = if n > 99 { 42 } else { 32 };
-    let end = w - 86 - badge;
     text(
-        40,
+        if tools { 83 } else { 12 },
         0,
-        end - 5,
+        w - if tools { 83 } else { 12 },
         HEADER,
         colors.text,
         &c.name.borrow(),
-        DT_SINGLELINE | DT_VCENTER,
+        center | DT_END_ELLIPSIS,
     );
-    rounded(end, 11, end + badge, 33, 11, colors.hover);
-    text(
-        end,
-        0,
-        end + badge,
-        HEADER,
-        colors.text,
-        &n.to_string(),
-        center,
-    );
-    for dx in [-5, 0, 5] {
-        rounded(w - 61 + dx, 21, w - 59 + dx, 23, 1, colors.muted);
-    }
-    surface.chevron(s(w - 20), s(22), s(5), c.fold.get(), colors.muted);
     let row = if c.list.get() { LIST_ROW } else { ROW };
-    if !c.fold.get() {
+    if expanded {
         let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
         c.offset.set(start);
-        if n == 0 {
+        if n == 0 && c.filter.get() == 0 && c.source.borrow().is_none() {
+            let cy = (HEADER + b) / 2;
+            let side = s(34);
+            smooth_icon(
+                dc,
+                (r.right - side) / 2,
+                s(cy - 33) - side / 2,
+                side,
+                136,
+                |tmp| {
+                    let pen = CreatePen(PS_SOLID, 10, colors.muted);
+                    let prev = SelectObject(tmp, pen);
+                    let line = |points: &[(i32, i32)]| {
+                        let points: Vec<_> = points
+                            .iter()
+                            .map(|&(x, y)| POINT { x: 4 * x, y: 4 * y })
+                            .collect();
+                        Polyline(tmp, points.as_ptr(), points.len() as i32);
+                    };
+                    line(&[(6, 12), (6, 3), (21, 3), (29, 11), (29, 29), (11, 29)]);
+                    line(&[(21, 3), (21, 11), (29, 11)]);
+                    let bend = [(3, 31), (3, 21), (9, 16), (16, 16)]
+                        .map(|(x, y)| POINT { x: 4 * x, y: 4 * y });
+                    PolyBezier(tmp, bend.as_ptr(), 4);
+                    line(&[(13, 13), (16, 16), (13, 19)]);
+                    SelectObject(tmp, prev);
+                    DeleteObject(pen);
+                },
+            );
+            for (y, label) in [
+                (cy - 5, "拖动文件到格子中"),
+                (cy + 17, "分类整理你的文件吧"),
+            ] {
+                surface.label(
+                    RECT {
+                        left: 0,
+                        top: s(y),
+                        right: r.right,
+                        bottom: s(y + 22),
+                    },
+                    s(15),
+                    400,
+                    colors.text,
+                    label,
+                    center,
+                );
+            }
+        } else if n == 0 {
             text(
                 0,
                 HEADER,
                 w,
                 b,
                 colors.muted,
-                "拖入个人桌面项目以移动收纳",
+                if c.filter.get() != 0 {
+                    "没有符合条件的项目"
+                } else {
+                    "暂无可显示的项目"
+                },
                 center,
             );
         }
@@ -581,25 +813,18 @@ unsafe fn render(h: HWND, c: &Card) {
                 id
             });
             if icon != 0 {
-                DrawIconEx(
-                    dc,
-                    s(if c.list.get() {
-                        x + 8
-                    } else {
-                        x + (width - GRID_ICON) / 2
-                    }),
-                    s(y + if c.list.get() {
-                        (LIST_ROW - LIST_ICON) / 2
-                    } else {
-                        4
-                    }),
-                    icon,
-                    s(if c.list.get() { LIST_ICON } else { GRID_ICON }),
-                    s(if c.list.get() { LIST_ICON } else { GRID_ICON }),
-                    0,
-                    0,
-                    DI_NORMAL,
-                );
+                let list = c.list.get();
+                let left = s(if list {
+                    x + 8
+                } else {
+                    x + (width - GRID_ICON) / 2
+                });
+                let top = s(y + if list { (LIST_ROW - LIST_ICON) / 2 } else { 4 });
+                let side = s(if list { LIST_ICON } else { GRID_ICON });
+                let native = GetSystemMetrics(SM_CXICON).max(1);
+                smooth_icon(dc, left, top, side, native, |tmp| {
+                    DrawIconEx(tmp, 0, 0, icon, native, native, 0, 0, DI_NORMAL);
+                });
             }
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             let label = if name.to_ascii_lowercase().ends_with(".lnk") {
@@ -637,29 +862,106 @@ unsafe fn render(h: HWND, c: &Card) {
             fill(w - 5, y, w - 2, y + thumb, colors.accent);
         }
     }
+    if c.grips.get() && !c.locked.get() && !c.fold.get() && c.motion.get().is_none() {
+        let dot = |x: i32, y: i32| rounded(x - 2, y - 2, x + 2, y + 2, 2, 0x646464);
+        for (x, dir) in [(8, 1), (w - 8, -1)] {
+            dot(x, b - 14);
+            dot(x, b - 8);
+            dot(x + 6 * dir, b - 8);
+        }
+        for dx in [-6, 0, 6] {
+            dot(w / 2 + dx, b - 8);
+        }
+    }
     surface.present(h, dc, s(15), None, colors);
     SelectObject(dc, old);
 
     DeleteDC(dc);
 }
-unsafe fn fold(i: usize, c: &Card) {
+const FRAME: usize = 42;
+unsafe fn stop_motion(c: &Card) {
+    KillTimer(c.hwnd.get(), FRAME);
+    c.inside.set(false);
+    c.grips.set(false);
+    c.preview.set(false);
+    c.entered.set(None);
+    c.motion.set(None);
+}
+unsafe fn animate(c: &Card) {
     let h = c.hwnd.get();
     let mut r = zeroed();
-    GetWindowRect(h, &mut r);
+    GetClientRect(h, &mut r);
+    let target = if c.fold.get() && !c.preview.get() {
+        unit(h, HEADER)
+    } else {
+        c.height.get()
+    };
+    c.motion.set(Some((Instant::now(), r.bottom, target)));
+    if SetTimer(h, FRAME, 15, None) == 0 || r.bottom == target {
+        frame(c, Instant::now() + Duration::from_secs(1));
+    }
+    InvalidateRect(h, null(), 0);
+}
+unsafe fn frame(c: &Card, now: Instant) {
+    let h = c.hwnd.get();
+    if let Some((start, from, to)) = c.motion.get() {
+        let t = (now.saturating_duration_since(start).as_secs_f32() / 0.18).min(1.);
+        let height = from + ((to - from) as f32 * t * t * (3. - 2. * t)).round() as i32;
+        let mut r = zeroed();
+        GetClientRect(h, &mut r);
+        if height != r.bottom {
+            SetWindowPos(
+                h,
+                0,
+                0,
+                0,
+                r.right,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            UpdateWindow(h);
+        }
+        if t >= 1. {
+            c.motion.set(None);
+        }
+    }
+    if c.motion.get().is_none() && !c.inside.get() {
+        KillTimer(h, FRAME);
+    }
+}
+unsafe fn pointer(c: &Card, inside: bool, now: Instant) {
+    if c.inside.replace(inside) != inside {
+        if !inside {
+            tooltip::clear(c.hwnd.get());
+            c.grips.set(false);
+        }
+        c.entered.set(inside.then_some(now));
+        c.hover.set(None);
+        InvalidateRect(c.hwnd.get(), null(), 0);
+        if inside {
+            SetTimer(c.hwnd.get(), FRAME, 15, None);
+        }
+    }
+    let preview = inside
+        && option(HOVER)
+        && c.fold.get()
+        && c.entered
+            .get()
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(180));
+    if c.preview.replace(preview) != preview {
+        animate(c);
+    }
+}
+unsafe fn fold(i: usize, c: &Card) {
+    c.entered.set(None);
+    c.preview.set(false);
     c.fold.set(!c.fold.get());
-    SetWindowPos(
-        h,
-        0,
-        0,
-        0,
-        r.right - r.left,
-        if c.fold.get() {
-            unit(h, HEADER)
-        } else {
-            c.height.get()
-        },
-        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-    );
+    if c.fold.get() {
+        let mut pt = zeroed();
+        GetCursorPos(&mut pt);
+        c.inside.set(WindowFromPoint(pt) == c.hwnd.get());
+    }
+    animate(c);
     remember(i);
 }
 unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
@@ -676,50 +978,24 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
         );
         item(m, 1, "打开", 0);
         if let Ok(st) = Store::current() {
-            if st.owns(c.slot.get(), p) {
-                item(m, 12, "移回桌面", 0);
-            } else {
-                if p.parent() == Some(st.desktop()) {
-                    item(m, 15, "将旧入口的原文件移入格子", 0);
+            if c.source.borrow().is_none() {
+                if st.owns(c.slot.get(), p) {
+                    item(m, 12, "移回桌面", 0);
+                } else {
+                    if p.parent() == Some(st.desktop()) {
+                        item(m, 15, "将旧入口的原文件移入格子", 0);
+                    }
+                    item(m, 12, "移除旧入口（原文件不变）", 0);
                 }
-                item(m, 12, "移除旧入口（原文件不变）", 0);
             }
         }
         item(m, 2, "在资源管理器中定位", 0);
         item(m, 0, "", MF_SEPARATOR);
     }
-    item(m, 7, "添加新格子", 0);
-    item(m, 8, "重命名", 0);
-    item(
-        m,
-        9,
-        if c.list.get() {
-            "切换到图标视图"
-        } else {
-            "切换到列表视图"
-        },
-        0,
-    );
-    item(m, 0, "", MF_SEPARATOR);
-    item(m, 3, if c.fold.get() { "展开" } else { "收起" }, 0);
-    item(m, 4, "刷新全部格子", 0);
-    item(m, 5, "隐藏此格子", 0);
-    item(m, 6, "重置格子布局", 0);
-    item(m, 0, "", MF_SEPARATOR);
-    item(m, 10, "设置…", 0);
-    item(m, 11, "检测更新", 0);
-    item(m, 0, "", MF_SEPARATOR);
-    item(
-        m,
-        13,
-        if c.locked.get() {
-            "解锁格子"
-        } else {
-            "锁定格子"
-        },
-        0,
-    );
-    item(m, 14, "解散格子…", 0);
+    if file.is_none() {
+        populate(m);
+    }
+    SetForegroundWindow(h);
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
     let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
@@ -731,29 +1007,12 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
                 notice(h, "请先结束重命名。");
                 return;
             }
-            let prompt = format!(
-                "解散「{}」？共 {} 项。收纳的文件将移回桌面，同名文件自动编号。旧版快捷入口将移除，原文件保留原位。{}",
-                title(i),
-                c.files.borrow().len(),
-                if count() == 1 {
-                    "最后一个格子将重置为「我的桌面」。"
-                } else {
-                    ""
-                }
-            );
-            if MessageBoxW(
-                h,
-                wide(&prompt).as_ptr(),
-                wide("解散格子").as_ptr(),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
-            ) == IDYES
-            {
-                dissolve(i);
-            }
+            dissolve(i);
         }
         1 | 2 => {
             if let Some(p) = file {
                 if id == 1 {
+                    record(&p);
                     launch(h, &p)
                 } else {
                     let mut arg = OsString::from("/select,\"");
@@ -772,32 +1031,14 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
                 }
             }
         }
-        3 => fold(i, c),
-        4 => {
-            for j in 0..count() {
-                if let Ok(st) = Store::current() {
-                    let other = card(j);
-                    if let Ok(files) = st.items(other.slot.get()) {
-                        sync(&other, &st, files);
-                    }
-                }
-                card(j).icons.borrow_mut().clear();
-                InvalidateRect(card(j).hwnd.get(), null(), 0);
-            }
-        }
-        5 => {
-            ShowWindow(h, SW_HIDE);
-        }
-        6 => reset(),
         7 => add(),
         8 => panel::rename(i),
-        9 => {
-            c.list.set(!c.list.get());
-            c.offset.set(0);
-            remember(i);
-            InvalidateRect(h, null(), 0);
-        }
-        10 => panel::open(),
+        10 => panel::organizer(),
+        16 => mapping(h),
+        17 => frequent(h),
+        18 => organize(h),
+        19 | 20 => backup(h, id == 20),
+        21 => exit_board(),
         11 => update::check(),
         15 => {
             if let Some(p) = file {
@@ -871,9 +1112,51 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     }
     let i = n as usize - 1;
     let c = card(i);
-    let scale = |v: i32| v * 96 / GetDpiForWindow(h).max(1) as i32;
+    let scale = |v: i32| v * DESIGN_DPI / GetDpiForWindow(h).max(1) as i32;
     let x = scale(l as i16 as i32);
     let y = scale((l >> 16) as i16 as i32);
+    if matches!(msg, WM_MOUSEMOVE | WM_NCMOUSEMOVE) && c.drag.borrow().is_none() {
+        let mut pt = POINT {
+            x: l as i16 as i32,
+            y: (l >> 16) as i16 as i32,
+        };
+        if msg == WM_NCMOUSEMOVE {
+            ScreenToClient(h, &mut pt);
+        }
+        let (px, py) = (scale(pt.x), scale(pt.y));
+        let (width, height) = size(h);
+        let tool = tool_at(px, py, width);
+        if let Some(tool) = tool {
+            let (cx, label) = tool.hint(&c, width);
+            tooltip::hover(h, unit(h, cx), unit(h, 45), label);
+        } else {
+            tooltip::clear(h);
+        }
+        let edge = tool.is_none()
+            && !c.locked.get()
+            && !c.fold.get()
+            && (px < 20 || px >= width - 20 || py < 8 || py >= height - 20);
+        if c.grips.replace(edge) != edge {
+            InvalidateRect(h, null(), 0);
+        }
+        if !c.inside.get()
+            && (tool.is_some() || edge || c.fold.get() || c.files.borrow().is_empty())
+        {
+            pointer(&c, true, Instant::now());
+        }
+    }
+    if matches!(
+        msg,
+        WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_NCLBUTTONDOWN
+            | WM_NCRBUTTONDOWN
+            | WM_DESTROY
+            | WM_SHOWWINDOW
+            | WM_ENTERSIZEMOVE
+    ) {
+        tooltip::clear(h);
+    }
     match msg {
         WM_PAINT => {
             let mut ps = zeroed();
@@ -885,9 +1168,52 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         WM_SYSCOMMAND if c.locked.get() && matches!(w as u32 & 0xfff0, SC_MOVE | SC_SIZE) => {
             return 0
         }
+        WM_WINDOWPOSCHANGING => {
+            let pos = &mut *(l as *mut WINDOWPOS);
+            if pos.flags & SWP_NOMOVE == 0 {
+                let area = work_area();
+                let mut client = zeroed();
+                GetClientRect(h, &mut client);
+                let width = if pos.flags & SWP_NOSIZE != 0 {
+                    client.right
+                } else {
+                    pos.cx
+                };
+                pos.x = pos.x.clamp(area.left, (area.right - width).max(area.left));
+            }
+            return DefWindowProcW(h, msg, w, l);
+        }
+        WM_ENTERSIZEMOVE => {
+            let mut p = zeroed();
+            let mut r = zeroed();
+            if GetCursorPos(&mut p) != 0 && GetWindowRect(h, &mut r) != 0 {
+                c.origin.set(Some((p, r)));
+            }
+        }
         WM_MOVING | WM_SIZING if !c.locked.get() => {
             let edge = if msg == WM_MOVING { 0 } else { w as u32 };
-            align(i, &mut *(l as *mut RECT), edge);
+            let r = &mut *(l as *mut RECT);
+            let area = work_area();
+            if let Some((start, base)) = c.origin.get() {
+                let mut p = zeroed();
+                if GetCursorPos(&mut p) != 0 {
+                    let [mx, my] = sides(edge);
+                    *r = base;
+                    shift(mx, &mut r.left, &mut r.right, p.x - start.x);
+                    shift(my, &mut r.top, &mut r.bottom, p.y - start.y);
+                    if mx == Adjust::Start {
+                        r.left = r.left.min(r.right - unit(h, 254));
+                    }
+                    if mx == Adjust::End {
+                        r.right = r.right.max(r.left + unit(h, 254));
+                    }
+                    if my == Adjust::End {
+                        r.bottom = r.bottom.max(r.top + unit(h, 134));
+                    }
+                }
+            }
+            align(i, r, edge);
+            contain_x(r, area, sides(edge)[0]);
             return 1;
         }
         WM_ERASEBKGND => return 1,
@@ -899,14 +1225,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             ScreenToClient(h, &mut p);
             let (x, y) = (scale(p.x), scale(p.y));
             let (width, b) = size(h);
-            if c.locked.get() || (y < HEADER && (x < 40 || x >= width - 82)) {
+            if c.locked.get() || tool_at(x, y, width).is_some() {
                 return HTCLIENT as isize;
             }
-            return if !c.fold.get() && x >= width - 14 && y >= b - 14 {
+            return if !c.fold.get() && x >= width - 19 && y >= b - 19 {
                 HTBOTTOMRIGHT
-            } else if !c.fold.get() && x < 8 && y >= b - 14 {
+            } else if !c.fold.get() && x < 19 && y >= b - 19 {
                 HTBOTTOMLEFT
-            } else if !c.fold.get() && y >= b - 5 {
+            } else if !c.fold.get() && (y >= b - 5 || ((x - width / 2).abs() <= 16 && y >= b - 14))
+            {
                 HTBOTTOM
             } else if !c.fold.get() && x < 5 {
                 HTLEFT
@@ -927,19 +1254,20 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         WM_SIZE => {
             let mut r = zeroed();
             GetClientRect(h, &mut r);
-            if !c.fold.get() {
+            if !c.fold.get() && c.motion.get().is_none() {
                 c.height.set(r.bottom);
             }
             InvalidateRect(h, null(), 0);
         }
         WM_EXITSIZEMOVE => {
+            c.origin.set(None);
             clear_guides();
             remember(i);
         }
         WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => fold(i, &c),
         WM_NCRBUTTONUP => menu(h, i, &c, None),
         WM_LBUTTONDOWN => {
-            let file = hit(h, &c, x, y).and_then(|j| c.files.borrow().get(j).cloned());
+            let file = hit(h, &c, x, y).and_then(|j| visible(&c).get(j).cloned());
             if let Some(p) = file {
                 if Store::current().is_ok_and(|st| st.owns(c.slot.get(), &p)) {
                     // The tile normally uses WS_EX_NOACTIVATE. Full mouse capture
@@ -985,6 +1313,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 }
             }
         }
+        WM_TIMER if w == FRAME => {
+            let now = Instant::now();
+            if c.inside.get() && c.origin.get().is_none() && GetCapture() == 0 {
+                let mut pt = zeroed();
+                GetCursorPos(&mut pt);
+                pointer(&c, WindowFromPoint(pt) == h, now);
+            }
+            frame(&c, now);
+        }
         WM_MOUSEMOVE => {
             let new = hit(h, &c, x, y);
             if c.hover.replace(new) != new {
@@ -995,24 +1332,34 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             let (width, b) = size(h);
             let step = if (w >> 16) as i16 > 0 { -1 } else { 1 };
             c.offset
-                .set(layout(&c, width, b, c.files.borrow().len(), c.offset.get() + step).2);
+                .set(layout(&c, width, b, visible(&c).len(), c.offset.get() + step).2);
             c.hover.set(None);
             InvalidateRect(h, null(), 0);
         }
         WM_LBUTTONUP if y < HEADER => {
-            if x < 40 {
-                toggle_lock(i)
-            } else if x >= size(h).0 - 40 {
-                fold(i, &c)
-            } else if x >= size(h).0 - 82 {
-                menu(h, i, &c, None)
+            tooltip::clear(h);
+            match tool_at(x, y, size(h).0) {
+                Some(Tool::Fold) => fold(i, &c),
+                Some(Tool::Lock) => toggle_lock(i),
+                Some(Tool::Menu) => menu(h, i, &c, None),
+                Some(Tool::Filter) => {
+                    filter::open(h, &c);
+                }
+                Some(Tool::View) => change_view(i, &c),
+                None => {}
             }
         }
+        WM_MENUCHAR if matches!(w & 0xffff, 77 | 109) && GetMenuItemID(l as HMENU, 0) == 8 => {
+            return (MNC_EXECUTE as isize) << 16
+        }
+        WM_MEASUREITEM => return measure(h, l),
+        WM_DRAWITEM => return draw(h, l),
         WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
-            let file = hit(h, &c, x, y).and_then(|j| c.files.borrow().get(j).cloned());
+            let file = hit(h, &c, x, y).and_then(|j| visible(&c).get(j).cloned());
             if msg == WM_RBUTTONUP {
                 menu(h, i, &c, file)
             } else if let Some(p) = file {
+                record(&p);
                 launch(h, &p);
             }
         }
@@ -1027,8 +1374,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
 pub unsafe fn test_panel() -> bool {
     assert_eq!(count(), 1);
     assert!(card(0).files.borrow().is_empty());
-    assert_eq!(title(0), "我的桌面");
+    assert_eq!(title(0), "我的文件");
     add();
+    assert_eq!(title(1), "新建格子");
+    let new = card(1);
+    assert!(!new.fold.get() && !new.list.get() && !new.locked.get());
+    assert_eq!(new.height.get(), unit(new.hwnd.get(), 190));
     rename(1, "测试格子");
     assert_eq!(title(1), "测试格子");
     hide();
@@ -1075,6 +1426,7 @@ pub unsafe fn test_panel() -> bool {
             return false;
         }
         fold(i, &c);
+        frame(&c, Instant::now() + Duration::from_secs(1));
         if !c.files.borrow().is_empty() && hit(h, &c, 30, 64) != Some(0) {
             return false;
         }
@@ -1082,13 +1434,82 @@ pub unsafe fn test_panel() -> bool {
     let h = card(0).hwnd.get();
     let mut rect = zeroed();
     GetWindowRect(h, &mut rect);
+    assert_eq!(rect.right - rect.left, unit(h, 326));
+    if GetDpiForWindow(h) == 120 {
+        assert_eq!(
+            (unit(h, 326), unit(h, 44), unit(h, 17), unit(h, 16)),
+            (326, 44, 17, 16)
+        );
+    }
+    let width = size(h).0;
+    for x in [20, 45, width - 69, width - 45, width - 19] {
+        let point = ((unit(h, 22) as isize) << 16) | unit(h, x) as isize;
+        SendMessageW(h, WM_MOUSEMOVE, 0, point);
+        assert_eq!(tooltip::active(h), Some(unit(h, x)));
+        assert!(!card(0).grips.get());
+        UpdateWindow(h);
+    }
+    tooltip::test(h);
+    pointer(&card(0), false, Instant::now());
+    assert!(tooltip::active(h).is_none());
+    let click = |x| {
+        SendMessageW(
+            h,
+            WM_LBUTTONUP,
+            0,
+            ((unit(h, 22) as isize) << 16) | unit(h, x) as isize,
+        );
+    };
+    click(20);
+    assert!(card(0).fold.get());
+    frame(&card(0), Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        size(h).1,
+        unit(h, 44) * DESIGN_DPI / GetDpiForWindow(h) as i32
+    );
+    let c = card(0);
+    organizer::toggle(h, HOVER);
+    pointer(&c, false, Instant::now());
+    let now = Instant::now();
+    pointer(&c, true, now);
+    pointer(&c, true, now + Duration::from_millis(200));
+    assert!(c.preview.get() && c.fold.get());
+    frame(&c, Instant::now() + Duration::from_millis(90));
+    assert!(size(h).1 > HEADER && size(h).1 < 370);
+    pointer(&c, false, Instant::now());
+    frame(&c, Instant::now() + Duration::from_secs(1));
+    assert!(!c.inside.get() && !c.preview.get() && c.fold.get());
+    organizer::toggle(h, HOVER);
+    click(20);
+    frame(&c, Instant::now() + Duration::from_secs(1));
+    click(257);
+    assert!(card(0).list.get());
+    click(257);
+    assert!(!card(0).list.get());
     let mut proposed = rect;
     proposed.top = rect.bottom + unit(h, 12);
     proposed.bottom = proposed.top + unit(h, 180);
     proposed.right = rect.left + unit(h, 400);
     proposed.left += unit(h, 4);
-    let fixed = proposed.right;
+    let fixed = proposed.right.min(work_area().right);
     let h1 = card(1).hwnd.get();
+    let mut second = zeroed();
+    GetWindowRect(h1, &mut second);
+    assert_eq!(second.right - second.left, rect.right - rect.left);
+    for dx in [3, 12] {
+        let mut moved = second;
+        shift(
+            Adjust::Move,
+            &mut moved.left,
+            &mut moved.right,
+            -unit(h, dx),
+        );
+        SendMessageW(h1, WM_MOVING, 0, (&mut moved as *mut RECT) as isize);
+        assert_eq!(
+            moved.left,
+            rect.left - if dx == 3 { 0 } else { unit(h, dx) }
+        );
+    }
     SendMessageW(
         h1,
         WM_SIZING,
@@ -1113,11 +1534,20 @@ pub unsafe fn test_panel() -> bool {
     let xy = (((rect.top + unit(h, 20)) as u16 as isize) << 16)
         | ((rect.left + unit(h, 90)) as u16 as isize);
     assert_eq!(SendMessageW(h, WM_NCHITTEST, 0, xy), HTCAPTION as isize);
+    for (dx, hit) in [(14, HTBOTTOMLEFT), (163, HTBOTTOM), (312, HTBOTTOMRIGHT)] {
+        let point = (((rect.bottom - unit(h, 8)) as u16 as isize) << 16)
+            | ((rect.left + unit(h, dx)) as u16 as isize);
+        assert_eq!(SendMessageW(h, WM_NCHITTEST, 0, point), hit as isize);
+        SendMessageW(h, WM_NCMOUSEMOVE, hit as usize, point);
+        assert!(c.grips.get());
+    }
+    pointer(&c, false, Instant::now());
+    assert!(!c.grips.get());
     SendMessageW(
         h,
         WM_LBUTTONUP,
         0,
-        ((unit(h, 21) as isize) << 16) | unit(h, 21) as isize,
+        ((unit(h, 21) as isize) << 16) | unit(h, 45) as isize,
     );
     assert!(card(0).locked.get());
     assert_eq!(SendMessageW(h, WM_NCHITTEST, 0, xy), HTCLIENT as isize);
@@ -1152,11 +1582,25 @@ pub unsafe fn test_panel() -> bool {
     let p = end_drag(h, &c).unwrap();
     remove_item(h, 0, &c, p);
     assert!(c.files.borrow().is_empty());
+    let extra = st.desktop().join("解散测试.txt");
+    std::fs::write(&extra, "keep").unwrap();
+    accept(0, vec![extra.clone()]);
+    assert!(!extra.exists());
     dissolve(0);
-    assert_eq!(title(0), "我的桌面");
+    assert_eq!(count(), 0);
+    assert_eq!(IsWindow(h), 0);
+    assert!(!layout_file(c.slot.get()).unwrap().exists());
+    assert_eq!(std::fs::read_to_string(&extra).unwrap(), "keep");
+    std::fs::remove_file(extra).unwrap();
+    open();
+    assert_eq!(count(), 0);
+    add();
+    assert_eq!(count(), 1);
+    assert_eq!(title(0), "新建格子");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
     let restored = st.desktop().join("测试文件 (2).txt");
     assert_eq!(std::fs::read_to_string(&restored).unwrap(), "first");
+    organizer::test_mapping(st.desktop(), &path);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(restored).unwrap();
     st.cleanup_test();
@@ -1170,6 +1614,25 @@ pub unsafe fn test_panel() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn horizontal_bounds() {
+        let a = RECT {
+            left: 10,
+            right: 1010,
+            top: 0,
+            bottom: 700,
+        };
+        for (mode, left, right, expected) in [
+            (Adjust::Move, -100, 226, (10, 336)),
+            (Adjust::Move, 890, 1216, (684, 1010)),
+            (Adjust::Start, -100, 400, (10, 400)),
+            (Adjust::End, 100, 1040, (100, 1010)),
+        ] {
+            let mut r = RECT { left, right, ..a };
+            contain_x(&mut r, a, mode);
+            assert_eq!((r.left, r.right), expected);
+        }
+    }
     #[test]
     fn scroll_limits() {
         assert_eq!(grid(390, 180, 63, 999), (4, 1, 15));
@@ -1300,6 +1763,16 @@ fn shift(mode: Adjust, lo: &mut i32, hi: &mut i32, delta: i32) {
         *hi += delta;
     }
 }
+fn contain_x(r: &mut RECT, area: RECT, mode: Adjust) {
+    if mode == Adjust::Move {
+        let width = (r.right - r.left).min(area.right - area.left);
+        r.left = r.left.clamp(area.left, area.right - width);
+        r.right = r.left + width;
+    } else {
+        r.left = r.left.max(area.left);
+        r.right = r.right.min(area.right);
+    }
+}
 unsafe fn align(index: usize, r: &mut RECT, edge: u32) {
     if !settings::guides() {
         clear_guides();
@@ -1307,7 +1780,7 @@ unsafe fn align(index: usize, r: &mut RECT, edge: u32) {
     }
     let h = card(index).hwnd.get();
     let gap = unit(h, 12);
-    let threshold = unit(h, 8);
+    let threshold = unit(h, 5);
     let modes = sides(edge);
     let mut best = [None::<(i32, i32, i32, i32)>; 2];
     for i in 0..count() {
@@ -1400,6 +1873,9 @@ unsafe fn toggle_lock(i: usize) {
 }
 unsafe fn return_contents(i: usize) -> bool {
     let c = card(i);
+    if c.source.borrow().is_some() {
+        return true;
+    }
     let slot = c.slot.get();
     let h = c.hwnd.get();
     let result = (|| -> std::io::Result<()> {
@@ -1449,6 +1925,12 @@ unsafe fn dissolve(i: usize) {
     if !return_contents(i) {
         return;
     }
+    if count() == 1 && !option(DEFAULT_DISMISSED) {
+        toggle(c.hwnd.get(), DEFAULT_DISMISSED);
+        if !option(DEFAULT_DISMISSED) {
+            return;
+        }
+    }
     if let Some(p) = layout_file(c.slot.get()) {
         if let Err(e) = std::fs::remove_file(p) {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -1461,8 +1943,5 @@ unsafe fn dissolve(i: usize) {
     CARDS.with(|v| v.borrow_mut().remove(i));
     for j in i..count() {
         SetWindowLongPtrW(card(j).hwnd.get(), GWLP_USERDATA, (j + 1) as isize);
-    }
-    if count() == 0 {
-        open();
     }
 }
