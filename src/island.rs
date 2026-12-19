@@ -592,12 +592,18 @@ struct Face {
     mic: f32,
     mouth: f32,
     lean: f32,
+    look: f32,
+    blush: f32,
+    stars: f32,
+    bars: f32,
+    left_wink: f32,
 }
 impl Face {
     fn pose(mode: u16, hover: Option<f32>, music: bool, focus: bool, idle: bool, t: f32) -> Self {
         let mut face = Self::default();
         if music {
-            let phase = (t / 15.) as usize % 6;
+            let segment = (t / 18.) as usize;
+            let phase = segment % 6;
             let beat = (t * 6.).sin();
             face.music = 1.;
             face.smile = match phase {
@@ -619,6 +625,10 @@ impl Face {
                 0.65 * (t * 3.).sin()
             };
             face.bob = beat * if phase == 4 { 1.65 } else { 1.0 };
+            let time = t % 18. - 15.;
+            if time >= 0. {
+                face.music_reaction(segment % 16, time);
+            }
             return face;
         }
         match mode {
@@ -640,6 +650,66 @@ impl Face {
             + face.heart * (t * 5.).sin() * 0.65;
         face
     }
+    fn music_reaction(&mut self, index: usize, time: f32) {
+        let wave = (time * std::f32::consts::TAU).sin();
+        let sway = (time * std::f32::consts::TAU / 3.).sin();
+        self.mic = 0.;
+        self.smile = 0.;
+        self.lean = 0.;
+        self.bob = wave * 0.6;
+        self.mouth = 0.18;
+        match index {
+            0 => self.wink = 1.,
+            1 => self.stars = 1.,
+            2 => { // 欢呼
+                self.smile = 1.;
+                self.bob = -2. * wave.abs();
+                self.mouth = 1.;
+            }
+            3 => self.heart = 1.,
+            4 => self.bars = 1.,
+            5 => { // 得意
+                self.focus = 1.;
+                self.wink = 0.6;
+                self.lean = 1.4;
+            }
+            6 => self.blush = 1.,
+            7 => {
+                self.wink = wave.max(0.);
+                self.left_wink = (-wave).max(0.);
+            }
+            8 => self.look = 2. * wave,
+            9 => self.look = 2. * sway.signum(),
+            10 => { // 偷笑
+                self.smile = 0.9;
+                self.bob = (time * 18.).sin();
+                self.blush = 0.6;
+            }
+            11 => { // 陶醉
+                self.sleep = 1.;
+                self.lean = 1.8 * sway;
+            }
+            12 => { // 被夸
+                self.smile = 1.;
+                self.blush = 1.;
+                self.bob = -1.5 * sway.abs();
+            }
+            13 | 14 => { // 探头和害羞偷看
+                self.bob = 2.5 - 3. * sway.abs();
+                self.focus = 1. - sway.abs();
+                self.look = 1.6 * sway;
+                if index == 14 {
+                    self.blush = 1.;
+                    self.left_wink = 0.9;
+                }
+            }
+            _ => { // 寻找
+                self.look = 1.8 * sway;
+                self.bob = 1.8 * (time * 4.).cos();
+                self.lean = self.look;
+            }
+        }
+    }
     fn approach(&mut self, target: Self, dt: f32) {
         let blend = 1. - (-dt / 0.08).exp();
         let mix = |a: f32, b: f32| {
@@ -658,9 +728,36 @@ impl Face {
         self.mic = mix(self.mic, target.mic);
         self.mouth = mix(self.mouth, target.mouth);
         self.lean = mix(self.lean, target.lean);
+        self.look = mix(self.look, target.look);
+        self.blush = mix(self.blush, target.blush);
+        self.stars = mix(self.stars, target.stars);
+        self.bars = mix(self.bars, target.bars);
+        self.left_wink = mix(self.left_wink, target.left_wink);
         self.bob = mix(self.bob, target.bob);
     }
 }
+#[test]
+fn music_cycle() {
+    let pose = |t| Face::pose(0, None, true, false, false, t);
+    let mut seen = Vec::new();
+    for i in 0..16 {
+        let start = i as f32 * 18.;
+        assert_eq!(pose(start).mic, if i % 2 == 0 { 1. } else { 0. });
+        let reaction = [15.25, 15.75, 16.5, 17.25].map(|t| pose(start + t));
+        assert!(reaction.iter().all(|face| face.mic == 0.));
+        assert!(!seen.contains(&reaction));
+        seen.push(reaction);
+    }
+    assert_eq!(pose(16. * 18. + 16.).wink, 1.);
+    assert_eq!(pose(18. + 16.).stars, 1.);
+    let mut face = pose(72. + 16.);
+    assert_eq!(face.bars, 1.);
+    for _ in 0..60 {
+        face.approach(Face::default(), 1. / 60.);
+    }
+    assert_eq!(face, Face::default());
+}
+
 #[test]
 fn reactions() {
     let pose = |hover, music, focus, idle| Face::pose(0, hover, music, focus, idle, 0.);
@@ -809,8 +906,8 @@ pub unsafe fn animate_eyes(h: HWND) {
     EYES.set(Some(gaze));
     if changed || old != gaze.face {
         let rect = RECT {
-            left: (x - 17) * dpi / 96,
-            right: (x + 17) * dpi / 96,
+            left: (x - 19) * dpi / 96,
+            right: (x + 19) * dpi / 96,
             top: (y - 14) * dpi / 96,
             bottom: (y + 14) * dpi / 96,
         };
@@ -833,10 +930,12 @@ pub unsafe fn preview_eyes(g: &Canvas, x: i32, y: i32, mode: u16) {
 }
 unsafe fn draw_eyes(g: &Canvas, x: i32, y: i32, gaze: Gaze) {
     let colors = theme::current();
-    let w = g.s(34);
+    let w = g.s(38);
     let h = g.s(28);
     let scale = g.dpi as f32 / 96.;
-    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let left = g.s(x + 4);
+    let top = g.s(y + 3);
+    GdiFlush();
     let f = gaze.face;
     let motion = (1. - f.music) * (1. - f.sleep - f.heart - f.smile).max(0.) * (1. - 0.8 * f.focus);
     let ink = |edge: f32| (0.5 - edge * scale).clamp(0., 1.);
@@ -846,17 +945,18 @@ unsafe fn draw_eyes(g: &Canvas, x: i32, y: i32, gaze: Gaze) {
             let cy = (j as f32 + 0.5 - h as f32 / 2.) / scale - f.bob;
             let right = cx >= 0.;
             let side = if right { 1. } else { -1. };
-            let px = cx - side * 5.5 - gaze.x * motion;
+            let px = cx - side * 5.5 - gaze.x * motion - f.look;
             let py = cy - gaze.y * motion * 0.62 + f.music;
-            let wink = if right { f.wink } else { 0. };
+            let wink = if right { f.wink } else { f.left_wink };
             let arc = (f.smile + f.sleep + wink).min(1.);
             let open = gaze.open * (1. - arc) * (1. - f.focus * 0.6);
             let spread = 2.8 * (1. - open);
             let q = px.clamp(-spread, spread);
             let curve = (f.smile + wink - f.sleep) * 1.7 * (q * q / 7.84 - 0.45);
             let bar = (px - q).hypot((py - curve).abs().max(open * 2.45) - open * 2.45);
-            let eye = ink(bar - 1.25 - 0.4 * open) * (1. - f.heart);
-            let blush = ink(((px - side * 1.3) * 0.68).hypot((py - 3.1) * 1.4) - 1.2) * f.smile;
+            let eye = ink(bar - 1.25 - 0.4 * open) * (1. - f.heart - f.stars - f.bars).max(0.);
+            let blush = ink(((px - side * 1.3) * 0.68).hypot((py - 3.1) * 1.4) - 1.2)
+                * (f.smile * (1. - f.music) + f.blush).min(1.);
             let size = 1. + 0.09 * f.bob;
             let u = px.abs() / size;
             let v = py / size;
@@ -875,40 +975,32 @@ unsafe fn draw_eyes(g: &Canvas, x: i32, y: i32, gaze: Gaze) {
                 ink(((cx - 5.) * 0.85 - (cy - 5.) * 0.53).abs() - 0.95) * ink((cy - 8.).abs() - 3.);
             let mic = bulb.max(shaft) * f.mic;
             let eye = eye.max(mouth).max(shaft * f.mic);
-            let tint = (blush * (1. - f.music) + heart + mic * bulb).min(1.);
-            let bg = (1. - eye - tint - phones).max(0.);
-            let channel = |shift: u32, pink: f32| {
-                let component = |v: u32| ((v >> shift) & 255) as f32;
-                (component(colors.surface) * bg
-                    + component(colors.text) * eye
-                    + tint * pink
-                    + phones * component(colors.accent))
-                .min(255.) as u32
-            };
-            pixels.push(channel(0, 255.) << 16 | channel(8, 100.) << 8 | channel(16, 148.));
+            let tint = (blush + heart + mic * bulb).min(1.);
+            let mut accent = phones;
+            if f.stars > 0. {
+                let star = u.max(v.abs()) + 2. * u.min(v.abs());
+                accent = accent.max(ink(star - 4.) * f.stars);
+            }
+            if f.bars > 0. {
+                let column = (px / 2.6).round().clamp(-1., 1.);
+                let height = 2.6 + 1.6 * (column + side * f.bob * 2.).sin();
+                let bar = (px - column * 2.6).abs().max(py.abs() - height + 0.85);
+                accent = accent.max(ink(bar - 0.85) * f.bars);
+            }
+            if f.music > 0. && cx > 10. && cy < -3. {
+                let u = cx + f.lean - 15.;
+                let v = cy + f.bob * 0.6 + 6.5;
+                let head = ink(((u + 1.2) * 0.8).hypot(v) - 1.55);
+                let stem = ink(u.hypot((v + 2.8).abs().max(2.8) - 2.8) - 0.72);
+                let flag = ink((u - 1.2).abs().max(1.2) - 1.2 + (v + 5.5 - u * 0.55).abs() - 0.85);
+                accent = accent.max(head.max(stem).max(flag) * f.music);
+            }
+            let paint = |color, opacity| g.surface.blend_pixel(left + i, top + j, color, opacity);
+            paint(colors.text, eye);
+            paint(0x9464ff, tint);
+            paint(colors.accent, accent);
         }
     }
-    let mut info: BITMAPINFO = zeroed();
-    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = w;
-    info.bmiHeader.biHeight = -h;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    StretchDIBits(
-        g.dc,
-        g.s(x + 6),
-        g.s(y + 3),
-        w,
-        h,
-        0,
-        0,
-        w,
-        h,
-        pixels.as_ptr().cast(),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
 }
 
 #[test]

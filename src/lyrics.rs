@@ -7,6 +7,7 @@ use std::sync::{
 use std::{cell::RefCell, io::Read, sync::mpsc};
 
 mod native;
+pub(crate) use native::kugou_progress;
 use native::song_identity;
 mod soda;
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -475,12 +476,12 @@ fn lrclib(song: &Song, title: &str, cancelled: &AtomicBool) -> Option<Lines> {
         .map(|r| r.1)
 }
 fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
-    let cache = root().map(|p| {
+    let cache_for = |duration| root().map(|p| {
         let key = format!(
             "{}|{}|{}",
             normalize(&song.title),
             normalize(&song.artist),
-            song.duration
+            duration
         );
         let hash = key.bytes().fold(0xcbf29ce484222325u64, |a, b| {
             (a ^ u64::from(b)).wrapping_mul(0x100000001b3)
@@ -506,8 +507,16 @@ fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
     if cancelled.load(Ordering::Relaxed) {
         return vec![];
     }
+    let cache = cache_for(song.duration);
     if let Some(rows) = cache.clone().and_then(local) {
         return rows;
+    }
+    if song.player == Player::Kugou && song.duration > 0 {
+        if let Some(rows) = cache_for(0).and_then(local) {
+            if rows.last().is_some_and(|row| row.0 <= song.duration * 1000 + 1000) {
+                return rows;
+            }
+        }
     }
     if song.player != Player::Netease {
         if let Some(rows) = native::lookup(song, cancelled) {

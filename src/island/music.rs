@@ -79,6 +79,13 @@ fn geometry(split: bool) -> (i32, i32, i32) {
         (95, 220, 93)
     }
 }
+fn on_seek_bar(split: bool, x: i32, y: i32) -> bool {
+    let (left, width, center) = geometry(split);
+    (left - 5..=left + width + 5).contains(&x) && (y - center).abs() <= 8
+}
+fn seek_ms(extent: i64, fraction: f32) -> i64 {
+    (extent as f64 * fraction as f64).round() as i64
+}
 fn preview(kind: Slider, actual: f32) -> f32 {
     GRAB.get()
         .filter(|g| g.kind == kind)
@@ -245,7 +252,14 @@ pub(super) unsafe fn draw(g: &Canvas, x: i32, track: Option<&Track>, date: &str,
             ink,
             &t.title,
         );
-        g.text(x + tx, ty + 18, tw, 18, 12, c.muted, false, &t.artist);
+        let subtitle = if t.seek_failed.is_some() {
+            "请在播放器内调整"
+        } else if t.pending_seek.is_some() {
+            "正在确认进度"
+        } else {
+            &t.artist
+        };
+        g.text(x + tx, ty + 18, tw, 18, 12, c.muted, false, subtitle);
         if split {
             words(g, x, t);
         }
@@ -264,17 +278,26 @@ pub(super) unsafe fn draw(g: &Canvas, x: i32, track: Option<&Track>, date: &str,
         g.text(x + 120, 29, 215, 26, 15, c.text, false, "暂无音乐");
     }
     let (bx, bw, by) = geometry(split);
-    let duration = track.map_or(0, |t| t.duration.max(0));
-    let elapsed_ms = track.map_or(0, Track::clock_ms).clamp(0, duration * 1000);
-    let fraction = preview(
-        Slider::Seek,
-        elapsed_ms as f32 / (duration * 1000).max(1) as f32,
-    );
-    let seconds = if GRAB.get().is_some_and(|g| g.kind == Slider::Seek) {
-        (fraction as f64 * duration as f64).floor() as i64
+    let extent = track.map_or(0, Track::extent_ms);
+    let elapsed_ms = track
+        .map_or(0, |t| {
+            t.pending_seek.map_or_else(|| t.clock_ms(), |(ms, _)| ms)
+        })
+        .max(0);
+    let seeking = GRAB.get().is_some_and(|g| g.kind == Slider::Seek);
+    let fraction = if extent > 0 {
+        preview(Slider::Seek, (elapsed_ms as f32 / extent as f32).min(1.))
     } else {
-        elapsed_ms / 1000
+        0.
     };
+    let position = if seeking {
+        seek_ms(extent, fraction)
+    } else if extent > 0 {
+        elapsed_ms.min(extent)
+    } else {
+        elapsed_ms
+    };
+    let seconds = position / 1000;
     let width = (bw as f32 * fraction).round() as i32;
     let base = if track.is_none() {
         blend(c.surface, 0xffffff, 0.32)
@@ -298,10 +321,16 @@ pub(super) unsafe fn draw(g: &Canvas, x: i32, track: Option<&Track>, date: &str,
             }
         }
     }
-    if GRAB.get().is_some_and(|g| g.kind == Slider::Seek) {
-        g.box_(x + bx + width - 4, by - 4, 8, 8, 4, ink);
+    if seeking || (extent > 0 && cursor(g.h).is_some_and(|(x, y)| on_seek_bar(split, x, y))) {
+        let r = if seeking { 6 } else { 5 };
+        g.box_(x + bx + width - r, by - r, r * 2, r * 2, r, ink);
     }
     let (ty, sz, rx) = if split { (87, 10, 183) } else { (82, 14, 320) };
+    let remaining = if extent > 0 {
+        format!("-{}", elapsed((extent / 1000 - seconds).max(0)))
+    } else {
+        "--:--".into()
+    };
     g.text(x + 43, ty, 51, 20, sz, ink, false, &elapsed(seconds));
     g.text(
         x + rx,
@@ -311,7 +340,7 @@ pub(super) unsafe fn draw(g: &Canvas, x: i32, track: Option<&Track>, date: &str,
         sz,
         ink,
         true,
-        &format!("-{}", elapsed(duration - seconds)),
+        &remaining,
     );
     let y = BUTTON_Y;
     g.text(
@@ -428,14 +457,13 @@ pub(super) unsafe fn press(h: HWND, p: POINT) -> bool {
     };
     let dpi = body_dpi(h);
     let (x, y) = (p.x * 96 / dpi, p.y * 96 / dpi);
-    let (bx, bw, by) = geometry(lyrics::enabled(121));
     let kind = if VOLUME.get()
         && t.volume.is_some()
         && (263..346).contains(&x)
         && (74..104).contains(&y)
     {
         Slider::Volume
-    } else if t.duration > 0 && (bx - 4..bx + bw + 4).contains(&x) && (y - by).abs() <= 7 {
+    } else if t.extent_ms() > 0 && on_seek_bar(lyrics::enabled(121), x, y) {
         Slider::Seek
     } else {
         return false;
@@ -452,6 +480,9 @@ pub(super) unsafe fn press(h: HWND, p: POINT) -> bool {
 }
 pub(super) unsafe fn motion(h: HWND) -> bool {
     let Some(mut grab) = GRAB.get() else {
+        if active() && !TIMER.get() {
+            InvalidateRect(h, null(), 0);
+        }
         return false;
     };
     if let Some((x, _)) = cursor(h) {
@@ -481,7 +512,12 @@ pub(super) unsafe fn release(h: HWND, l: isize) -> bool {
             let value = fraction(grab.kind, l as i16 as i32 * 96 / body_dpi(h));
             let cmd = match grab.kind {
                 Slider::Seek => {
-                    Command::Seek((t.duration as f64 * 1000. * value as f64).round() as i64)
+                    let extent = t.extent_ms();
+                    if extent == 0 {
+                        InvalidateRect(h, null(), 0);
+                        return true;
+                    }
+                    Command::Seek(seek_ms(extent, value))
                 }
                 Slider::Volume => Command::Volume((100. * value).round() as u32),
             };
@@ -568,8 +604,13 @@ pub(super) unsafe fn click(h: HWND, x: i32, y: i32) {
 fn music_states() {
     assert_eq!(level(2, 0., false), level(3, 1., false));
     assert_ne!(level(1, 0., true), level(1, 0.2, true));
+    assert!(on_seek_bar(true, 132, 82));
+    assert!(on_seek_bar(false, 315, 93));
+    assert!(!on_seek_bar(true, 132, 118));
     assert_eq!(fraction(Slider::Volume, 304), 0.5);
     assert_eq!(fraction(Slider::Seek, 132), 0.5);
+    assert_eq!(seek_ms(215_600, fraction(Slider::Seek, 132)), 107_800);
+    assert_eq!(seek_ms(215_600, fraction(Slider::Seek, 230)), 215_600);
     assert_eq!(wrap("一二三四五六七八九十"), ("一二三四五六七八九", "十"));
 }
 

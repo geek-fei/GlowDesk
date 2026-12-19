@@ -51,7 +51,7 @@ fn netease_id(song: &Song) -> Option<u64> {
     file.take(512 * 1024 + 1).read_to_end(&mut raw).ok()?;
     queue_id(song, &serde_json::from_slice(&raw).ok()?)
 }
-fn directory(ini: PathBuf, section: &str, key: &str) -> Option<PathBuf> {
+fn profile(ini: &std::path::Path, section: &str, key: &str) -> Option<OsString> {
     use windows_sys::Win32::System::WindowsProgramming::GetPrivateProfileStringW;
     let mut buf = [0u16; 1024];
     let n = unsafe {
@@ -61,10 +61,39 @@ fn directory(ini: PathBuf, section: &str, key: &str) -> Option<PathBuf> {
             null(),
             buf.as_mut_ptr(),
             1024,
-            path16(&ini).as_ptr(),
+            path16(ini).as_ptr(),
         )
     };
-    (n > 0 && n < 1023).then(|| PathBuf::from(OsString::from_wide(&buf[..n as usize])))
+    (n > 0 && n < 1023).then(|| OsString::from_wide(&buf[..n as usize]))
+}
+fn directory(ini: PathBuf, section: &str, key: &str) -> Option<PathBuf> {
+    profile(&ini, section, key).map(PathBuf::from)
+}
+
+pub(crate) fn kugou_progress(t: &media::Track) -> Option<(i64, i64)> {
+    let ini = PathBuf::from(std::env::var_os("APPDATA")?).join("KuGou8/KuGou.ini");
+    let modified = ini.metadata().ok()?.modified().ok()?;
+    let age = modified.elapsed().ok()?;
+    if age.as_secs() > 35 || t.artist.trim().is_empty() {
+        return None;
+    }
+    let read = |key| profile(&ini, "PlaybackState", key)?.into_string().ok();
+    let name = read("LastPlayingTitleName")?;
+    let (artist, title) = name.split_once(" - ")?;
+    let (title, artists) = song_identity(title, artist);
+    let (current, singers) = song_identity(&t.title, &t.artist);
+    if title.is_empty()
+        || title != current
+        || singers.is_empty()
+        || !singers.iter().all(|name| artists.contains(name))
+    {
+        return None;
+    }
+    let ms = read("LastPlayingSongPos")?.parse::<i64>().ok()?;
+    if !(0..86_400_000).contains(&ms) || ini.metadata().ok()?.modified().ok()? != modified {
+        return None;
+    }
+    Some((ms, age.as_millis() as i64))
 }
 fn timed(raw: &str) -> Option<Lines> {
     let mut rows = Vec::new();

@@ -215,6 +215,13 @@ impl Surface {
     }
     // Supersample the small power symbol in logical coordinates. Both the
     // ring and bolt share one mask so the centre keeps its real background.
+    pub unsafe fn blend_pixel(&self, x: i32, y: i32, color: u32, opacity: f32) {
+        if opacity <= 0. || self.bits.is_null() || x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let pixel = self.bits.add((y * self.w + x) as usize);
+        *pixel = mix(*pixel, color.swap_bytes() >> 8, (opacity * 255.).round().min(255.) as u32);
+    }
     pub unsafe fn power_symbol(&self, cx: i32, cy: i32, dpi: i32, color: u32) {
         if self.bits.is_null() {
             return;
@@ -377,6 +384,23 @@ impl Drop for Surface {
         }
     }
 }
+#[test]
+fn transparent_pixels_preserve_background() {
+    let mut pixels = [0x123456u32; 3];
+    let surface = Surface {
+        bitmap: 0,
+        bits: pixels.as_mut_ptr(),
+        w: 3,
+        h: 1,
+    };
+    unsafe {
+        surface.blend_pixel(0, 0, 0xff, 0.);
+        surface.blend_pixel(1, 0, 0xff, 0.5);
+        surface.blend_pixel(2, 0, 0xff, 1.);
+    }
+    assert_eq!(pixels, [0x123456, 0x891a2b, 0xff0000]);
+}
+
 #[test]
 fn fractional_corners() {
     assert_eq!(coverage(0, 0, 16), 0);
