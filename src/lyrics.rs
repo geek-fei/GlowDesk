@@ -152,7 +152,9 @@ fn timestamp(s: &str) -> Option<i64> {
 fn parse(raw: &str) -> Lines {
     let mut lines = Vec::new();
     let mut offset = 0i64;
-    if let Some(json) = raw.strip_prefix("DAOZAI_TIMED_LYRICS_1\n") {
+    if let Some(json) = raw.split_once('\n').and_then(|(header, body)| {
+        header.ends_with("_TIMED_LYRICS_1").then_some(body)
+    }) {
         if let Ok(Value::Array(rows)) = serde_json::from_str(json) {
             for row in rows {
                 if let (Some(t), Some(text)) = (row["t"].as_f64(), row["text"].as_str()) {
@@ -512,30 +514,6 @@ fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
             return rows;
         }
     }
-    if let Some(dir) = std::env::var_os("APPDATA") {
-        let dir = PathBuf::from(dir).join("Daozai").join("lyrics");
-        let mut titles = vec![normalize(&song.title)];
-        let clean = normalize(clean_title(&song.title, &song.artist));
-        if !titles.contains(&clean) {
-            titles.push(clean);
-        }
-        for title in titles {
-            for duration in [0, 1, -1, 2, -2, 3, -3]
-                .into_iter()
-                .filter_map(|d| song.duration.checked_add(d))
-                .filter(|d| *d > 0 && song.duration > 0)
-                .chain([0])
-            {
-                let key = format!("{}|{}|{}", title, normalize(&song.artist), duration);
-                let hash = key.bytes().fold(0xcbf29ce484222325u64, |a, b| {
-                    (a ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                });
-                if let Some(rows) = local(dir.join(format!("{hash:016x}.lrc"))) {
-                    return rows;
-                }
-            }
-        }
-    }
     let by_id = if song.player == Player::Netease {
         native::lookup(song, cancelled)
     } else {
@@ -884,7 +862,7 @@ fn timing() {
     assert_eq!(index(&lines, 1000), 1);
     assert_eq!(encode("A & B"), "A%20%26%20B");
     assert_eq!(
-        parse("DAOZAI_TIMED_LYRICS_1\n[{\"t\":1.25,\"text\":\"demo\"}]")[0].0,
+        parse("TEST_TIMED_LYRICS_1\n[{\"t\":1.25,\"text\":\"demo\"}]")[0].0,
         1250
     );
 }

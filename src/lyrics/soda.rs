@@ -1,4 +1,4 @@
-// Adapted from Daozai v0.6.77, see LICENSE-Daozai.txt
+// See LICENSE-ThirdParty.txt
 //! 只读解析汽水 3.7 媒体缓存中的原生歌词；不读取登录配置或音频。
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};

@@ -103,11 +103,6 @@ pub(super) fn lookup(song: &Song, cancelled: &AtomicBool) -> Option<Lines> {
     match song.player {
         Player::Netease => {
             let id = netease_id(song)?;
-            if let Some(rows) = std::env::var_os("APPDATA").and_then(|p| {
-                local(PathBuf::from(p).join(format!("Daozai/lyrics/netease-{id}.lrc")))
-            }) {
-                return Some(rows);
-            }
             if !song.online || cancelled.load(Ordering::Relaxed) {
                 return None;
             }

@@ -142,7 +142,7 @@ fn browser(path: &str) -> bool {
     let name = path.rsplit('\\').next().unwrap_or(path);
     BROWSERS.iter().any(|s| s.eq_ignore_ascii_case(name))
 }
-// Adapted from Daozai v0.6.77, see LICENSE-Daozai.txt
+// See LICENSE-ThirdParty.txt
 fn game_window_hint(class: &str, exe: &str) -> Option<bool> {
     let exe = exe.to_ascii_lowercase();
     if browser(&exe)

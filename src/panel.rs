@@ -694,7 +694,7 @@ unsafe fn color_page(g: &Canvas) {
     for (i, (name, desc, on)) in [
         ("极简刘海", "收起时显示一条细线", b.minimal),
         (
-            "岛仔吉祥物",
+            "吉祥物",
             "收起时常驻，播放音乐时一起唱歌",
             settings::eyes(),
         ),
