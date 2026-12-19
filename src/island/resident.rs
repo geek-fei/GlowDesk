@@ -314,24 +314,45 @@ fn saved_order() {
     assert_eq!(Layout::parse(&v.encode()), v);
 }
 
-pub(super) unsafe fn draw(
-    g: &Canvas,
-    x: i32,
-    y: i32,
+pub(super) struct Row {
+    items: Vec<(Item, i32)>,
+    power: Option<Power>,
+    countdown: Option<f32>,
+    timer: String,
+}
+const GAP: i32 = 8;
+const PAD: i32 = 12;
+impl Row {
+    pub(super) fn width(&self) -> i32 {
+        let n = self.items.len() as i32;
+        (self.items.iter().map(|i| i.1).sum::<i32>() + 2 * PAD + GAP * (n - 1).max(0)).max(56)
+    }
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn measure(
+    dpi: i32,
+    vertical: bool,
+    v: Layout,
+    power: Option<Power>,
+    eyes: bool,
+    countdown: Option<f32>,
     time: &str,
     date: &str,
     lunar: &str,
     mode: usize,
     playing: bool,
-) {
-    let v = preview();
-    let power = battery();
-    let colors = theme::current();
-    let vertical = side();
-    let countdown = focus::progress();
+) -> Row {
+    let timer = if countdown.is_some() {
+        focus::compact_time()
+    } else {
+        String::new()
+    };
+    let text = |s: &str, size: i32| {
+        (surface::text_width(s, (size * dpi + 48) / 96, 400) * 96 + dpi - 1) / dpi + 4
+    };
     let visible = |item: Item| match item {
         Battery => power.is_some(),
-        Eyes => show_eyes(),
+        Eyes => eyes,
         Time => v.time,
         Date => mode != 0,
         Music => playing,
@@ -359,54 +380,128 @@ pub(super) unsafe fn draw(
             }
         } else {
             match item {
-                Battery => {
-                    if power.unwrap().ac {
-                        20
-                    } else {
-                        33
-                    }
-                }
-                Eyes => 34,
-                Time => {
-                    if time.contains(' ') {
-                        91
-                    } else {
-                        67
-                    }
-                }
-                Date => 72,
+                Battery if power.unwrap().ac => 20,
+                Battery => text("100%", 11),
+                Eyes => 38,
+                Time => text(time, if time.contains(' ') { 13 } else { 14 }),
+                Date => match mode {
+                    1 => text(lunar, 11),
+                    3 => text(date, 11).max(text(lunar, 11)),
+                    _ => text(date, 11),
+                },
                 Music => 23,
-                Focus => 42,
+                Focus => text(&timer, 12).max(38),
             }
         };
         items.push((item, size));
     }
-    let available = if vertical { HEIGHT - 4 } else { SMALL - 8 };
+    Row {
+        items,
+        power,
+        countdown,
+        timer,
+    }
+}
+pub(super) unsafe fn layout(
+    dpi: i32,
+    time: &str,
+    date: &str,
+    lunar: &str,
+    mode: usize,
+    playing: bool,
+) -> Row {
+    measure(
+        dpi,
+        side(),
+        preview(),
+        battery(),
+        show_eyes(),
+        focus::progress(),
+        time,
+        date,
+        lunar,
+        mode,
+        playing,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn draw(
+    g: &Canvas,
+    x: i32,
+    y: i32,
+    time: &str,
+    date: &str,
+    lunar: &str,
+    mode: usize,
+    row: Row,
+) {
+    let Row {
+        mut items,
+        power,
+        countdown,
+        timer,
+    } = row;
+    let colors = theme::current();
+    let vertical = side();
+    let available = if vertical {
+        HEIGHT - 4
+    } else {
+        compact_width() - 8
+    };
     let mut total = items.iter().map(|s| s.1).sum::<i32>();
+    let cramped = !vertical && total > available;
     if total > available {
-        for (item, size) in &mut items {
-            *size = if vertical {
-                match item {
+        if vertical {
+            for (item, size) in &mut items {
+                *size = match item {
                     Time => 39,
                     Date => 26,
                     _ => *size,
-                }
-            } else {
-                match item {
-                    Time => 65,
-                    Date => 54,
-                    Focus => 36,
+                };
+            }
+        } else {
+            // Collapse spacing first. Only abbreviate text when the work area is too narrow.
+            let mut deficit = total - available;
+            for (item, size) in &mut items {
+                let min = match item {
+                    Time => 54,
+                    Date => 44,
+                    Focus => 34,
                     _ => *size,
+                };
+                let cut = deficit.min((*size - min).max(0));
+                *size -= cut;
+                deficit -= cut;
+            }
+            if deficit > 0 {
+                let sum = available + deficit;
+                for (_, size) in &mut items {
+                    *size = (*size * available / sum).max(1)
                 }
-            };
+            }
         }
         total = items.iter().map(|s| s.1).sum();
     }
     if items.is_empty() {
-        g.box_(x + 19, y + 15, 8, 4, 2, colors.muted);
+        g.box_(
+            x + if vertical {
+                19
+            } else {
+                compact_width() / 2 - 4
+            },
+            y + 15,
+            8,
+            4,
+            2,
+            colors.muted,
+        );
         return;
     }
-    let gap = ((available - total) / (items.len() as i32 + 1)).clamp(0, 10);
+    let gap = if vertical {
+        ((available - total) / (items.len() as i32 + 1)).clamp(0, 10)
+    } else {
+        ((available - total) / (items.len() as i32 - 1).max(1)).clamp(0, GAP)
+    };
     let mut pos = (available - total - gap * (items.len() as i32 - 1)) / 2;
     for (item, size) in items {
         let (l, top, w, h) = if vertical {
@@ -449,7 +544,7 @@ pub(super) unsafe fn draw(
                     if w <= 36 { 10 } else { 12 },
                     colors.accent,
                     true,
-                    &focus::compact_time(),
+                    &timer,
                 );
                 g.box_(
                     l + 2,
@@ -481,7 +576,7 @@ pub(super) unsafe fn draw(
                             line,
                         )
                     }
-                } else if !period.is_empty() && w < 90 {
+                } else if cramped && !period.is_empty() && w < 90 {
                     g.text(l, top, w, 15, 11, colors.muted, true, period);
                     g.text(l, top + 14, w, 18, 13, colors.text, true, digits);
                 } else {
@@ -504,7 +599,7 @@ pub(super) unsafe fn draw(
                     .unwrap_or(date)
                     .replace('月', "/")
                     .replace('日', "");
-                let solar = if w <= 54 { &short } else { date };
+                let solar = if cramped && w <= 54 { &short } else { date };
                 if vertical {
                     let (a, b) = if mode == 1 {
                         lunar
@@ -538,7 +633,7 @@ pub(super) unsafe fn draw(
                         top + 17,
                         w,
                         15,
-                        if w <= 54 { 9 } else { 11 },
+                        if cramped && w <= 54 { 9 } else { 11 },
                         colors.muted,
                         true,
                         lunar,
@@ -549,7 +644,7 @@ pub(super) unsafe fn draw(
                         top,
                         w,
                         h,
-                        if w <= 54 { 10 } else { 11 },
+                        if cramped && w <= 54 { 10 } else { 11 },
                         colors.muted,
                         true,
                         if mode == 1 { lunar } else { solar },
@@ -587,4 +682,77 @@ pub unsafe fn smoke(h: HWND) {
     assert!(!LAYOUT.get().time);
     tap(pt(638, 214 + panel::extra() / 4));
     assert!(LAYOUT.get().time);
+}
+
+#[test]
+fn adaptive_width() {
+    unsafe {
+        for dpi in [77, 96, 120, 144, 192, 269] {
+            let date = "12月31日 周四";
+            let lunar = "闰十一月二十九";
+            let time = "下午 12:58:59";
+            let row = |clock: &str, mode, all: bool| {
+                measure(
+                    dpi,
+                    false,
+                    Layout {
+                        order: DEFAULT,
+                        time: true,
+                    },
+                    all.then_some(Power {
+                        ac: false,
+                        percent: 100,
+                    }),
+                    all,
+                    all.then_some(0.5),
+                    clock,
+                    date,
+                    lunar,
+                    mode,
+                    all,
+                )
+            };
+            let short = row("8:09", 0, false);
+            let long = row(time, 0, false);
+            let both = row(time, 3, false);
+            let full = row(time, 3, true);
+            assert!(
+                short.width() < long.width()
+                    && long.width() < both.width()
+                    && both.width() < full.width()
+            );
+            assert_eq!(full.items.len(), 6);
+            assert!(full.width() > 244);
+            eprintln!(
+                "dpi={dpi} logical widths: {} {} {} {}",
+                short.width(),
+                long.width(),
+                both.width(),
+                full.width()
+            );
+            for (item, label, size) in [
+                (Time, time, 13),
+                (Date, date, 11),
+                (Date, lunar, 11),
+                (Battery, "100%", 11),
+                (Focus, full.timer.as_str(), 12),
+            ] {
+                let span = full.items.iter().find(|v| v.0 == item).unwrap().1;
+                surface::assert_fits(label, (size * dpi + 48) / 96, 400, span * dpi / 96);
+            }
+            let title = "这是一段用于验证收起状态的长歌名 · A Long Title (Live Version)";
+            let px = 11 * dpi / 96;
+            let needed = (surface::text_width(title, px, 600) * 96 + dpi - 1) / dpi + 6;
+            assert!(needed + 116 > 348);
+            surface::assert_fits(title, px, 600, needed * dpi / 96);
+            let area = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            };
+            assert!(full.width() < width_limit(area, dpi));
+            assert!(width_limit(RECT { right: 200, ..area }, dpi) * dpi / 96 < 200);
+        }
+    }
 }

@@ -6,13 +6,49 @@ use std::sync::{
 };
 use std::{cell::RefCell, io::Read, sync::mpsc};
 
+mod native;
+use native::song_identity;
+mod soda;
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Player {
+    Qq,
+    Netease,
+    Kuwo,
+    Kugou,
+    Soda,
+    Bodian,
+    #[default]
+    Other,
+}
+impl Player {
+    pub fn from_source(source: &str) -> Self {
+        let id = source.to_ascii_lowercase();
+        for (key, player) in [
+            ("qqmusic", Self::Qq),
+            ("cloudmusic", Self::Netease),
+            ("kwmusic", Self::Kuwo),
+            ("kugou", Self::Kugou),
+            ("sodamusic", Self::Soda),
+            ("汽水音乐", Self::Soda),
+            ("bodian_pc", Self::Bodian),
+        ] {
+            if id.contains(key) {
+                return player;
+            }
+        }
+        Self::Other
+    }
+}
+fn tolerance(seconds: i64) -> f64 {
+    10f64.max(seconds as f64 * 0.03)
+}
 type Lines = Vec<(i64, String)>;
 #[derive(Clone, PartialEq)]
 struct Song {
     title: String,
     artist: String,
     duration: i64,
-    qq: bool,
+    player: Player,
     online: bool,
 }
 #[derive(Default)]
@@ -283,17 +319,23 @@ fn candidates(song: &Song, rows: &[Value], qq: bool) -> Vec<String> {
         if missing && (song.duration <= 0 || delta > 2. || names.is_empty()) {
             continue;
         }
-        if delta <= 6. {
-            matches.push((delta, id, credits(&names.join("/"))))
+        if delta <= tolerance(song.duration) {
+            let artists = credits(&names.join("/"));
+            matches.push((
+                delta,
+                id,
+                artists.clone(),
+                !missing && credits(&song.artist) != artists,
+            ))
         }
     }
-    matches.sort_by(|a, b| a.0.total_cmp(&b.0));
+    matches.sort_by(|a, b| a.3.cmp(&b.3).then(a.0.total_cmp(&b.0)));
     // With no artist metadata, don't guess between multiple performers.
     if song.artist.trim().is_empty() && matches.windows(2).any(|w| w[0].2 != w[1].2) {
         return vec![];
     }
     let mut ids = Vec::new();
-    for (_, id, _) in matches {
+    for (_, id, _, _) in matches {
         if !ids.contains(&id) {
             ids.push(id)
         }
@@ -339,7 +381,9 @@ fn provider(song: &Song, qq: bool, query: &str, cancelled: &AtomicBool) -> Optio
             "/result/songs"
         })?
         .as_array()?;
-    candidates(song, rows, qq).iter().find_map(|id| {
+    let ids = candidates(song, rows, qq);
+    drop(data);
+    ids.iter().find_map(|id| {
         let path = if qq {
             format!("/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid={id}&format=json&nobase64=1")
         } else {
@@ -371,13 +415,38 @@ fn online(song: &Song, cancelled: &AtomicBool) -> Option<Lines> {
     if !missing {
         queries.push(title)
     }
+    let mut fallback = None;
     for query in queries {
-        for qq in [song.qq, !song.qq] {
+        for qq in [song.player == Player::Qq, song.player != Player::Qq] {
             if let Some(lines) = provider(song, qq, query, cancelled) {
-                return Some(lines);
+                if !romanized(title, &lines) {
+                    return Some(lines);
+                }
+                fallback.get_or_insert(lines);
             }
         }
     }
+    lrclib(song, title, cancelled)
+        .filter(|rows| fallback.is_none() || !romanized(title, rows))
+        .or(fallback)
+}
+fn romanized(title: &str, lines: &Lines) -> bool {
+    let native = |c: char| matches!(c,'ぁ'..='ヿ'|'㐀'..='鿿'|'가'..='힣');
+    if !title.chars().any(native) {
+        return false;
+    }
+    let (mut original, mut latin) = (0usize, 0usize);
+    for c in lines.iter().flat_map(|(_, line)| line.chars()) {
+        if native(c) {
+            original += 1
+        } else if c.is_ascii_alphabetic() {
+            latin += 1
+        }
+    }
+    latin >= 40 && original * 19 < latin
+}
+fn lrclib(song: &Song, title: &str, cancelled: &AtomicBool) -> Option<Lines> {
+    let missing = song.artist.trim().is_empty();
     if missing || cancelled.load(Ordering::Relaxed) {
         return None;
     }
@@ -392,7 +461,7 @@ fn online(song: &Song, cancelled: &AtomicBool) -> Option<Lines> {
         .iter()
         .filter_map(|row| {
             let delta = (row["duration"].as_f64()? - song.duration as f64).abs();
-            if (song.duration > 0 && delta > 6.)
+            if (song.duration > 0 && delta > tolerance(song.duration))
                 || normalize(row["trackName"].as_str()?) != normalize(title)
                 || !compatible_artist(&song.artist, &[row["artistName"].as_str()?])
             {
@@ -404,6 +473,18 @@ fn online(song: &Song, cancelled: &AtomicBool) -> Option<Lines> {
         .map(|r| r.1)
 }
 fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
+    let cache = root().map(|p| {
+        let key = format!(
+            "{}|{}|{}",
+            normalize(&song.title),
+            normalize(&song.artist),
+            song.duration
+        );
+        let hash = key.bytes().fold(0xcbf29ce484222325u64, |a, b| {
+            (a ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+        p.join("lyrics/cache").join(format!("{hash:016x}.lrc"))
+    });
     if let Some(p) = root() {
         let name = format!("{} - {}", song.artist, song.title);
         let safe: String = name
@@ -417,6 +498,17 @@ fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
             })
             .collect();
         if let Some(rows) = local(p.join("lyrics").join(format!("{safe}.lrc"))) {
+            return rows;
+        }
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return vec![];
+    }
+    if let Some(rows) = cache.clone().and_then(local) {
+        return rows;
+    }
+    if song.player != Player::Netease {
+        if let Some(rows) = native::lookup(song, cancelled) {
             return rows;
         }
     }
@@ -444,7 +536,57 @@ fn lookup(song: &Song, cancelled: &AtomicBool) -> Lines {
             }
         }
     }
-    online(song, cancelled).unwrap_or_default()
+    let by_id = if song.player == Player::Netease {
+        native::lookup(song, cancelled)
+    } else {
+        None
+    };
+    let rows = by_id
+        .or_else(|| online(song, cancelled))
+        .unwrap_or_default();
+    if let Some(path) = cache.filter(|_| !rows.is_empty() && !cancelled.load(Ordering::Relaxed)) {
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        if let Ok(mut out) = std::fs::File::create(path) {
+            use std::io::Write;
+            for (ms, text) in &rows {
+                if writeln!(
+                    out,
+                    "[{:02}:{:02}.{:03}]{}",
+                    ms / 60000,
+                    ms / 1000 % 60,
+                    ms % 1000,
+                    text
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    rows
+}
+// While a network call finishes, keep only the newest request. Exit when idle.
+fn schedule(task: impl FnOnce() + Send + 'static) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: std::sync::Mutex<(bool, Option<Job>)> = std::sync::Mutex::new((false, None));
+    let mut q = QUEUE.lock().unwrap();
+    q.1 = Some(Box::new(task));
+    if q.0 {
+        return;
+    }
+    q.0 = true;
+    std::thread::spawn(|| loop {
+        let job = {
+            let mut q = QUEUE.lock().unwrap();
+            let Some(job) = q.1.take() else {
+                q.0 = false;
+                return;
+            };
+            job
+        };
+        job();
+    });
 }
 pub unsafe fn sync(h: HWND) {
     island::sync_strip(h);
@@ -458,7 +600,7 @@ pub unsafe fn sync(h: HWND) {
         title: t.title,
         artist: t.artist,
         duration: t.duration,
-        qq: t.qq,
+        player: t.player,
         online: enabled(123),
     });
     STATE.with(|cell| {
@@ -483,7 +625,10 @@ pub unsafe fn sync(h: HWND) {
             state.pending = Some(rx);
             let cancelled = state.cancelled.clone();
             let smoke = settings::smoke();
-            std::thread::spawn(move || {
+            schedule(move || {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
                 let rows = if smoke {
                     parse(
                         "[00:00]窗边回响着熟悉的旋律\n[01:20]同步歌词测试\n[01:24]再听一遍这段旋律",
@@ -540,12 +685,12 @@ pub unsafe fn request_online(h: HWND) {
         return;
     }
     let question = if enabled(123) {
-        "关闭联网匹配歌词？关闭后只读取本地歌词和岛仔缓存。"
+        "关闭联网匹配歌词？关闭后只读取本地歌词和缓存。"
     } else if STATE.with(|s| {
         let d = s.borrow();
         d.key.is_some() && d.lines.is_empty() && d.pending.is_none()
     }) {
-        "允许在本地没有歌词时，向网易云音乐、QQ 音乐或 LRCLIB 发送歌名和歌手以匹配歌词吗？可能包括浏览器媒体标题。"
+        "允许在本地没有歌词时，向网易云音乐、QQ 音乐或 LRCLIB 发送歌名和歌手或歌曲 ID 以匹配歌词吗？可能包括浏览器媒体标题。"
     } else {
         return;
     };
@@ -610,19 +755,51 @@ pub fn neighbours(t: &media::Track) -> (String, String, i32) {
     })
 }
 pub fn line(t: &media::Track, compact: bool) -> Option<String> {
-    line_with_limit(t, compact, if compact { 136 } else { 180 })
+    current_part(t, compact, |text, elapsed, duration| {
+        phrase(text, elapsed, duration, if compact { 136 } else { 180 })
+    })
 }
-pub fn compact_line(t: &media::Track, vertical: bool, eyes: bool) -> Option<String> {
-    // Vertical rendering uses one cell per non-space character, including Latin text.
-    let limit = match (vertical, eyes) {
-        (true, true) => 60,
-        (true, false) => 80,
-        (false, true) => 180,
-        (false, false) => 210,
-    };
-    line_with_limit(t, true, limit)
+pub fn compact_line(
+    t: &media::Track,
+    available: i32,
+    measure: impl Fn(&str) -> i32,
+) -> Option<String> {
+    current_part(t, true, |text, elapsed, duration| {
+        measured_phrase(text, elapsed, duration, available, &measure)
+    })
 }
-fn line_with_limit(t: &media::Track, compact: bool, limit: usize) -> Option<String> {
+fn measured_phrase<'a>(
+    text: &'a str,
+    elapsed: i64,
+    duration: i64,
+    available: i32,
+    measure: &impl Fn(&str) -> i32,
+) -> &'a str {
+    if measure(text) <= available {
+        return text;
+    }
+    let ends: Vec<_> = text.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+    let mut pages = Vec::new();
+    let mut first = 0;
+    let mut start = 0;
+    while first < ends.len() {
+        let count = ends[first..]
+            .partition_point(|&end| measure(&text[start..end]) <= available)
+            .max(1);
+        first += count;
+        let end = ends[first - 1];
+        pages.push(&text[start..end]);
+        start = end;
+    }
+    let page = (elapsed.max(0) as u128 * pages.len() as u128 / duration.max(1) as u128)
+        .min((pages.len() - 1) as u128) as usize;
+    pages[page].trim()
+}
+fn current_part(
+    t: &media::Track,
+    compact: bool,
+    part: impl FnOnce(&str, i64, i64) -> &str,
+) -> Option<String> {
     if !enabled(if compact { 122 } else { 121 }) {
         return None;
     }
@@ -633,10 +810,18 @@ fn line_with_limit(t: &media::Track, compact: bool, limit: usize) -> Option<Stri
             return None;
         }
         let now = position(t);
-        let i = index(&s.lines, now).checked_sub(1)?;
+        if compact && (s.lines.is_empty() || t.sampled.is_none()) {
+            return None;
+        }
+        let Some(i) = index(&s.lines, now).checked_sub(1) else {
+            return compact.then(|| "前奏".into());
+        };
+        if compact && s.lines[i].1.is_empty() {
+            return Some("间奏".into());
+        }
         let (start, text) = &s.lines[i];
         let duration = s.lines.get(i + 1).map_or(5500, |n| n.0 - start);
-        let part = phrase(text, now - start, duration, limit);
+        let part = part(text, now - start, duration);
         (!part.is_empty()).then(|| part.to_owned())
     })
 }
@@ -655,7 +840,7 @@ fn lyric_seek_pause_and_change() {
                 title: "A".into(),
                 artist: String::new(),
                 duration: 0,
-                qq: false,
+                player: Player::Other,
                 online: false,
             }),
             lines: parse("[00:01]first\n[00:05]second\n[00:06]third"),
@@ -671,6 +856,12 @@ fn lyric_seek_pause_and_change() {
     OPTIONS.set(5);
     assert!(line(&t, false).is_none());
     assert_eq!(line(&t, true).as_deref(), Some("first"));
+    t.millis = 0;
+    assert_eq!(line(&t, true).as_deref(), Some("前奏"));
+    STATE.with(|s| s.borrow_mut().lines.insert(1, (2500, String::new())));
+    t.millis = 3500;
+    assert_eq!(line(&t, true).as_deref(), Some("间奏"));
+    t.millis = 5000;
     OPTIONS.set(3);
     ADVANCE.set(350);
     t.millis = 5000;
@@ -705,7 +896,7 @@ pub fn check_local(t: &media::Track) {
             title: t.title.clone(),
             artist: t.artist.clone(),
             duration: t.duration,
-            qq: false,
+            player: t.player,
             online: false,
         },
         &AtomicBool::new(false),
@@ -728,7 +919,7 @@ fn public_example() {
         title: "Yellow".into(),
         artist: "Coldplay".into(),
         duration: 267,
-        qq: false,
+        player: Player::Other,
         online: true,
     };
     assert!(online(&s, &AtomicBool::new(false)).is_some_and(|lines| lines.len() > 5));
@@ -740,7 +931,7 @@ fn match_providers() {
         title: "测试".into(),
         artist: "歌手".into(),
         duration: 200,
-        qq: false,
+        player: Player::Other,
         online: true,
     };
     let rows = serde_json::json!([{"name":"测试","artists":[{"name":"歌手"}],"duration":220000,"id":3},{"name":"测试","ar":[{"name":"歌手"}],"dt":201000,"id":7}]);
@@ -774,7 +965,7 @@ fn recording_identity() {
         title: "样例 (Live) - QQ音乐".into(),
         artist: "乙、甲".into(),
         duration: 200,
-        qq: true,
+        player: Player::Qq,
         online: true,
     };
     let rows = serde_json::json!([
@@ -801,9 +992,19 @@ fn qq_public_example() {
         title: "如水年华（烟嗓版） - QQ音乐".into(),
         artist: "烟嗓船长".into(),
         duration: 225,
-        qq: true,
+        player: Player::Qq,
         online: true,
     };
     assert!(online(&song, &AtomicBool::new(true)).is_none());
     assert!(online(&song, &AtomicBool::new(false)).is_some_and(|lines| lines.len() > 5));
+}
+
+#[test]
+fn measured_lyric_pages() {
+    let width = |s: &str| s.chars().map(|c| if c.is_ascii() { 5 } else { 12 }).sum();
+    let line = "歌词Abc中文";
+    assert_eq!(measured_phrase(line, 0, 3000, 63, &width), line);
+    for (elapsed, want) in [(0, "歌词"), (1000, "Abc"), (2500, "中文")] {
+        assert_eq!(measured_phrase(line, elapsed, 3000, 24, &width), want);
+    }
 }

@@ -39,10 +39,73 @@ struct Label {
     flags: u32,
 }
 thread_local! {static LABELS:std::cell::RefCell<std::collections::HashMap<Label,Vec<u8>>>=Default::default();}
+fn label_scale(px: i32) -> i32 {
+    if px < 20 {
+        3
+    } else {
+        2
+    }
+}
+unsafe fn label_font(px: i32, weight: i32) -> HFONT {
+    let scale = label_scale(px);
+    CreateFontW(
+        -px * scale,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        ANTIALIASED_QUALITY as u32,
+        0,
+        wide("Microsoft YaHei UI").as_ptr(),
+    )
+}
+
+// Match the supersampled drawing path. Keep a small cache for animation frames.
+pub unsafe fn text_width(text: &str, px: i32, weight: i32) -> i32 {
+    thread_local! {static WIDTHS:std::cell::RefCell<Vec<(String,i32,i32,i32)>>=const{std::cell::RefCell::new(Vec::new())};}
+    WIDTHS.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if let Some(e) = entries
+            .iter()
+            .find(|e| e.1 == px && e.2 == weight && e.0 == text)
+        {
+            return e.3;
+        }
+        let dc = CreateCompatibleDC(0);
+        let font = label_font(px, weight);
+        let old = SelectObject(dc, font);
+        let mut bounds = zeroed();
+        DrawTextW(
+            dc,
+            wide(text).as_ptr(),
+            -1,
+            &mut bounds,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        DeleteObject(font);
+        DeleteDC(dc);
+        let scale = label_scale(px);
+        let w = (bounds.right + scale - 1) / scale;
+        if entries.len() >= 24 {
+            entries.clear()
+        }
+        if text.len() <= 2048 {
+            entries.push((text.to_owned(), px, weight, w))
+        }
+        w
+    })
+}
 impl Label {
     unsafe fn render(&self) -> Vec<u8> {
         // Large outlines avoid the small, aliased bitmap strikes in some CJK fonts.
-        let scale = if self.px < 20 { 3 } else { 2 };
+        let scale = label_scale(self.px);
         let (w, h) = (self.w * scale, self.h * scale);
         let dc = CreateCompatibleDC(0);
         let mask = Surface::new(dc, w, h);
@@ -51,22 +114,7 @@ impl Label {
             return vec![];
         }
         let old = SelectObject(dc, mask.bitmap);
-        let font = CreateFontW(
-            -self.px * scale,
-            0,
-            0,
-            0,
-            self.weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            ANTIALIASED_QUALITY as u32,
-            0,
-            wide("Microsoft YaHei UI").as_ptr(),
-        );
+        let font = label_font(self.px, self.weight);
         let prev = SelectObject(dc, font);
         PatBlt(dc, 0, 0, w, h, BLACKNESS);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -334,4 +382,32 @@ fn fractional_corners() {
     assert_eq!(coverage(0, 0, 16), 0);
     assert_eq!(coverage(16, 0, 16), 255);
     assert!((1..255).contains(&coverage(4, 4, 16)));
+}
+
+#[cfg(test)]
+pub unsafe fn assert_fits(text: &str, px: i32, weight: i32, w: i32) {
+    // Compare actual glyph masks against the same label with ample room.
+    let render = |width| {
+        Label {
+            text: text.to_owned(),
+            w: width,
+            h: px * 2,
+            px,
+            weight,
+            flags: DT_VCENTER | DT_SINGLELINE | DT_CENTER,
+        }
+        .render()
+    };
+    let actual = render(w);
+    let reference = render(w + 128);
+    assert!(actual.iter().any(|&v| v > 0));
+    for (a, b) in actual
+        .chunks_exact(w as usize)
+        .zip(reference.chunks_exact(w as usize + 128))
+    {
+        assert!(
+            a == &b[64..64 + w as usize],
+            "text clipped: {text}, {px}px, width {w}"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+use super::lyrics;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use windows::{
     core::Result,
@@ -15,7 +16,7 @@ pub const SIDE: i32 = 112;
 pub struct Track {
     pub title: String,
     pub volume: Option<(u32, bool)>,
-    pub qq: bool,
+    pub player: lyrics::Player,
     pub artist: String,
     pub playing: bool,
     pub position: i64,
@@ -209,7 +210,7 @@ fn read(manager: &Manager, cmd: Command) -> Result<Track> {
         .unwrap_or_default()
         .to_string_lossy();
     let mut track = Track {
-        qq: source.to_ascii_lowercase().contains("qqmusic"),
+        player: lyrics::Player::from_source(&source),
         volume: unsafe { app_volume(&source, cmd) },
         title,
         artist,

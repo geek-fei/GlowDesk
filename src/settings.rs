@@ -27,6 +27,9 @@ fn save(value: u16) -> bool {
     std::fs::create_dir_all(path.parent().unwrap()).is_ok()
         && std::fs::write(path, value.to_string()).is_ok()
 }
+pub fn island_enabled() -> bool {
+    flag(ISLAND) || !READY.get()
+}
 fn flag(bit: u16) -> bool {
     CONFIG.get() & bit != 0
 }
@@ -70,6 +73,7 @@ unsafe fn attach(h: HWND) {
 }
 pub unsafe fn init(h: HWND) {
     ROOT.set(h);
+    island::avoid::init();
     lyrics::init();
     RESTART.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
     if !smoke() {
@@ -173,6 +177,7 @@ pub unsafe fn settings(h: HWND) {
         MF_GRAYED,
     );
     item(menu, 27, "设置…", 0);
+    island::avoid::menu(menu);
     item(menu, 0, "", MF_SEPARATOR);
     item(menu, 28, "新建格子", 0);
     item(menu, 20, "显示全部格子", 0);
@@ -200,6 +205,7 @@ pub unsafe fn settings(h: HWND) {
 pub unsafe fn action(c: u16) {
     let h = ROOT.get();
     match c {
+        600..=635 => island::avoid::action(h, c),
         120..=123 => lyrics::toggle(h, c),
         100..=104 => {
             // The three high bits store the expression. Selecting one enables eyes.

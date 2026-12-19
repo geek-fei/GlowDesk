@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod avoid;
 pub(crate) mod music;
 pub(crate) mod resident;
 use placement::Edge;
@@ -181,14 +182,19 @@ impl Drop for Canvas {
         }
     }
 }
-const SMALL: i32 = 244;
-const LYRIC_WIDTH: i32 = 348;
-thread_local! {static LYRIC_STRIP:Cell<bool>=const{Cell::new(false)};}
+thread_local! {
+ static LYRIC_STRIP:Cell<bool>=const{Cell::new(false)};
+ static CONTENT_WIDTH:Cell<i32>=const{Cell::new(56)};
+}
 fn compact_width() -> i32 {
-    if LYRIC_STRIP.get() && !theme::body().minimal {
-        LYRIC_WIDTH
-    } else {
-        SMALL
+    CONTENT_WIDTH.get()
+}
+fn width_limit(area: RECT, dpi: i32) -> i32 {
+    ((area.right - area.left) * 96 / dpi - 32).max(1)
+}
+unsafe fn fit_content(h: HWND, width: i32) {
+    if DRAG.get().is_none() && CONTENT_WIDTH.replace(width) != width {
+        resize(h)
     }
 }
 pub unsafe fn sync_strip(h: HWND) {
@@ -212,8 +218,11 @@ fn gap(dpi: i32) -> i32 {
         6 * dpi / 96
     }
 }
+fn minimal() -> bool {
+    avoid::active() || (theme::body().minimal && (side() || !LYRIC_STRIP.get()))
+}
 fn thin() -> bool {
-    theme::body().minimal && FRAME.get() == 0
+    minimal() && FRAME.get() == 0
 }
 unsafe fn resize(h: HWND) {
     let s = |n: i32| n * body_dpi(h) / 96;
@@ -228,7 +237,10 @@ unsafe fn resize(h: HWND) {
         if side() {
             (cw, ch)
         } else {
-            (s(SMALL + (300 - SMALL) * ease / 1000), ch)
+            (
+                s(compact_width() + (300 - compact_width()) * ease / 1000),
+                ch,
+            )
         }
     } else if side() {
         (
@@ -252,12 +264,14 @@ unsafe fn resize(h: HWND) {
     } else {
         (w + extra, b)
     };
-    let (w, b) = if theme::body().minimal {
-        let thickness = s(4) + (s(if side() { SIDE } else { BAR }) - s(4)) * ease / 1000;
+    let (w, b) = if minimal() {
+        let thickness = (body_dpi(h) * 9 + 96) / 192;
+        let length = s(44);
+        let shrink = |normal: i32, small: i32| (normal - small) * (1000 - ease) / 1000;
         if side() {
-            (w - cw + thickness, b)
+            (w - shrink(cw, thickness), b - shrink(ch, length) - extra)
         } else {
-            (w, b - ch + thickness)
+            (w - shrink(cw, length) - extra, b - shrink(ch, thickness))
         }
     } else {
         (w, b)
@@ -290,7 +304,10 @@ pub unsafe fn open_music(h: HWND) {
     open_page(h);
 }
 pub unsafe fn open_page(h: HWND) {
-    if IsWindowVisible(h) == 0 {
+    if avoid::hidden() {
+        return;
+    }
+    if !settings::island_enabled() {
         settings::action(1);
     }
     if IsWindowVisible(h) == 0 {
@@ -553,6 +570,7 @@ pub unsafe fn poll(h: HWND) {
     }
 }
 pub unsafe fn tick(h: HWND) {
+    avoid::update(h);
     if IsWindowVisible(h) == 0 {
         return;
     }
@@ -1168,8 +1186,56 @@ unsafe fn spotlight(
     DeleteObject(clip);
 }
 pub unsafe fn paint(h: HWND) {
+    let mut t = zeroed();
+    GetLocalTime(&mut t);
+    let format = clock::current();
+    let time = format.time(t.wHour, t.wMinute, t.wSecond);
+    let weekday = ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize];
+    let date = format!("{}月{}日 周{}", t.wMonth, t.wDay, weekday);
+    let moon = if thin() || format.date == 0 {
+        None
+    } else {
+        lunar(t.wYear, t.wMonth, t.wDay)
+    };
+    let mode = if moon.is_none() && format.date != 0 {
+        2
+    } else {
+        format.date
+    };
+    let lunar_text = moon.as_deref().unwrap_or("");
+    let track = if settings::music() {
+        media::current()
+    } else {
+        None
+    };
+    let playing = track.as_ref().is_some_and(|t| t.playing);
+    let dpi = body_dpi(h);
+    let mut lyric = None;
+    let mut row = None;
+    if !thin() && FRAME.get() < 9 {
+        let limit = width_limit(placement::area(), dpi);
+        if let Some(song) = track
+            .as_ref()
+            .filter(|t| !side() && t.playing && FRAME.get() == 0 && lyrics::enabled(122))
+        {
+            let margin = if show_eyes() { 80 } else { 40 };
+            let space = (limit - margin - 36 - 6).max(1);
+            let px = 11 * dpi / 96;
+            let measure = |text: &str| (surface::text_width(text, px, 600) * 96 + dpi - 1) / dpi;
+            let line = lyrics::compact_line(song, space, measure);
+            let label = line.as_deref().unwrap_or(&song.title);
+            fit_content(h, (measure(label) + margin + 36 + 6).max(136).min(limit));
+            lyric = Some((song, line, margin));
+        } else {
+            let layout = resident::layout(dpi, &time, &date, lunar_text, mode, playing);
+            if !side() && FRAME.get() == 0 {
+                fit_content(h, layout.width().min(limit))
+            }
+            row = Some(layout);
+        }
+    }
     let mut g = Canvas::new(h);
-    g.dpi = body_dpi(h);
+    g.dpi = dpi;
     let colors = if FRAME.get() >= 9 && pages::current() == Some(pages::Page::Music) {
         music::palette()
     } else {
@@ -1177,7 +1243,9 @@ pub unsafe fn paint(h: HWND) {
     };
     let width = (g.w * 96 + g.dpi / 2) / g.dpi;
     let height = (g.b * 96 + g.dpi / 2) / g.dpi;
-    let radius = if pages::current().is_none() {
+    let radius = if thin() {
+        (width.min(height) + 1) / 2
+    } else if pages::current().is_none() {
         17
     } else {
         17 + FRAME.get()
@@ -1209,26 +1277,8 @@ pub unsafe fn paint(h: HWND) {
     } else {
         spotlight(&g, width, height, radius, x, y, colors);
     }
-    let mut t = zeroed();
-    GetLocalTime(&mut t);
-    let format = clock::current();
-    let time = format.time(t.wHour, t.wMinute, t.wSecond);
-    let weekday = ["日", "一", "二", "三", "四", "五", "六"][t.wDayOfWeek as usize];
-    let date = format!("{}月{}日 周{}", t.wMonth, t.wDay, weekday);
-    let moon = lunar(t.wYear, t.wMonth, t.wDay);
-    let mode = if moon.is_none() && format.date != 0 {
-        2
-    } else {
-        format.date
-    };
-    let lunar_text = moon.as_deref().unwrap_or("");
-    let track = if settings::music() {
-        media::current()
-    } else {
-        None
-    };
     let expanded = FRAME.get() >= 9 && width >= 280;
-    let playing = track.as_ref().is_some_and(|t| t.playing);
+
     music::timer(h, playing);
     if expanded && pages::current() == Some(pages::Page::Music) {
         stop_eyes(h);
@@ -1246,69 +1296,36 @@ pub unsafe fn paint(h: HWND) {
             SetTimer(h, 8, 16, None);
         }
     }
-    if let Some(song) = track
-        .as_ref()
-        .filter(|t| t.playing && FRAME.get() == 0 && lyrics::enabled(122))
-    {
-        let line = lyrics::compact_line(song, side(), EYES.get().is_some());
+    if let Some((song, line, margin)) = lyric {
         let label = line.as_deref().unwrap_or(&song.title);
         let eyes = EYES.get();
-        if side() {
-            let cx = width / 2;
-            artwork(&g, cx - 10, 6, 20, song);
-            if let Some(gaze) = eyes {
-                draw_eyes(&g, cx - 23, 27, gaze);
-            }
-            let start = if eyes.is_some() { 60 } else { 30 };
-            let count = ((height - 20 - start) / 13).max(1) as usize;
-            let chars: Vec<_> = label.chars().filter(|c| !c.is_whitespace()).collect();
-            let top =
-                start + (height - 20 - start - (chars.len().min(count) as i32) * 13).max(0) / 2;
-            for (i, ch) in chars.iter().take(count).enumerate() {
-                let c = if i + 1 == count && chars.len() > count {
-                    '…'
-                } else {
-                    *ch
-                };
-                g.text(
-                    0,
-                    top + i as i32 * 13,
-                    width,
-                    13,
-                    12,
-                    colors.text,
-                    true,
-                    &c.to_string(),
-                );
-            }
-            music::bars(&g, cx, height - 11, true);
-        } else {
-            let left = (width - LYRIC_WIDTH).max(0) / 2;
-            artwork(&g, left + 11, y + 7, 20, song);
-            if let Some(gaze) = eyes {
-                draw_eyes(&g, left + 36, y, gaze);
-            }
-            let margin = if eyes.is_some() { 80 } else { 40 };
-            let right = width - left;
-            g.surface.label(
-                RECT {
-                    left: g.s(left + margin),
-                    top: g.s(y),
-                    right: g.s(right - 36),
-                    bottom: g.s(y + BAR),
-                },
-                g.s(12),
-                600,
-                colors.text,
-                label,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            music::bars(&g, right - 19, y + BAR / 2, true);
+        let left = (width - compact_width()).max(0) / 2;
+        artwork(&g, left + 11, y + 7, 20, song);
+        if let Some(gaze) = eyes {
+            draw_eyes(&g, left + 36, y, gaze);
         }
+
+        let right = width - left;
+        g.surface.label(
+            RECT {
+                left: g.s(left + margin),
+                top: g.s(y),
+                right: g.s(right - 36),
+                bottom: g.s(y + BAR),
+            },
+            g.s(11),
+            600,
+            colors.text,
+            label,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        music::bars(&g, right - 19, y + BAR / 2, true);
         return;
     }
     if !expanded {
-        resident::draw(&g, x, y, &time, &date, lunar_text, mode, playing);
+        if let Some(row) = row {
+            resident::draw(&g, x, y, &time, &date, lunar_text, mode, row);
+        }
         return;
     }
     if show_eyes() {
@@ -1520,7 +1537,7 @@ pub unsafe fn test(h: HWND) {
     placement::dock(Edge::Top);
     resize(h);
     UpdateWindow(h);
-    assert_eq!(compact_width(), LYRIC_WIDTH);
+    assert!(compact_width() >= 136);
     assert!(EYES.get().is_some());
     placement::dock(Edge::Left);
     resize(h);
@@ -1529,7 +1546,7 @@ pub unsafe fn test(h: HWND) {
     placement::dock(Edge::Top);
     open_music(h);
     music::click(h, 310, 118);
-    assert_eq!(compact_width(), SMALL);
+    assert!(!LYRIC_STRIP.get());
     assert!(!lyrics::enabled(122));
     collapse(h);
     SendMessageW(h, WM_PAINT, 0, 0);

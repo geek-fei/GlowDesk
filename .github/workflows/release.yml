@@ -24,6 +24,7 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/GlowDesk.exe "dist/$base-windows-x64.exe"
           Copy-Item assets/GlowDesk.ico "dist/$base.ico"
+          Copy-Item LICENSE-Daozai.txt "dist/$base-LICENSE-Daozai.txt"
           git archive --format=zip "--prefix=$base/" -o "dist/$base-source.zip" HEAD
           if ($LASTEXITCODE) { throw "Archive failed" }
           $hashes = Get-ChildItem dist -File | ForEach-Object { (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + "  " + $_.Name }

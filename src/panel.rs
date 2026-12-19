@@ -1186,7 +1186,9 @@ pub unsafe fn test() {
     assert!(theme::body().minimal);
     let mut line = zeroed();
     GetClientRect(settings::ROOT.get(), &mut line);
-    assert!(line.right.min(line.bottom) < line.right.max(line.bottom) / 10);
+    let dpi = (GetDpiForWindow(settings::ROOT.get()) as i32 * 140 + 50) / 100;
+    assert_eq!(line.right.max(line.bottom), 44 * dpi / 96);
+    assert_eq!(line.right.min(line.bottom), (9 * dpi + 96) / 192);
     color_click(628, appearance().switches + 24);
     color_click(425, appearance().shape + 18);
     color_click(601, appearance().size);
