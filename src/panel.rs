@@ -214,7 +214,7 @@ pub unsafe fn open() {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
         let available = (work.bottom - work.top) * 96 / GetDpiForSystem() as i32;
         EXTRA.set((available - 472 - 60).clamp(0, 96));
-        h = window("GlowDesk  ·  设置", 694, 472 + extra(), Some(proc));
+        h = window("浮光设置", 694, 472 + extra(), Some(proc));
         WIN.set(h);
     }
     if h != 0 {
@@ -1122,6 +1122,9 @@ unsafe extern "system" fn editor(h: HWND, msg: u32, w: usize, l: isize) -> isize
 }
 pub unsafe fn test() {
     open();
+    let mut title = [0u16; 32];
+    let n = GetWindowTextW(WIN.get(), title.as_mut_ptr(), 32);
+    assert_eq!(String::from_utf16_lossy(&title[..n as usize]), "浮光设置");
     assert_ne!(WIN.get(), 0);
     assert_eq!(navigation(45, 20), None);
     assert_eq!(navigation(45, 419), None);

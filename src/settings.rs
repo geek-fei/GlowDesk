@@ -170,13 +170,7 @@ pub unsafe fn settings(h: HWND) {
     if menu == 0 {
         return;
     }
-    item(
-        menu,
-        0,
-        &format!("GlowDesk   /   设置   v{VERSION}"),
-        MF_GRAYED,
-    );
-    item(menu, 27, "设置…", 0);
+    item(menu, 27, "浮光设置…", 0);
     island::avoid::menu(menu);
     item(menu, 0, "", MF_SEPARATOR);
     item(menu, 28, "新建格子", 0);

@@ -1175,7 +1175,11 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
     SetForegroundWindow(h);
     let mut pt = zeroed();
     GetCursorPos(&mut pt);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
+    let id = if file.is_none() {
+        track_card_menu(m, h, pt)
+    } else {
+        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null())
+    };
     DestroyMenu(m);
     match id {
         13 => toggle_lock(i),

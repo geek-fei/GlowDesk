@@ -15,12 +15,44 @@ pub(super) const MENU: [(usize, &str, u16); 12] = [
     (19, "备份布局", 0xe74e),
     (20, "还原布局", 0xe777),
 ];
+// Only observe native popup menus created on this UI thread while the card menu is open.
+unsafe extern "system" fn round_popup(code: i32, w: usize, l: isize) -> isize {
+    if code >= 0 {
+        let msg = &*(l as *const CWPSTRUCT);
+        if msg.message == WM_WINDOWPOSCHANGED && GetClassLongW(msg.hwnd, GCW_ATOM) == 32768 {
+            let pos = &*(msg.lParam as *const WINDOWPOS);
+            if pos.flags & SWP_NOSIZE == 0 && pos.cx > 0 && pos.cy > 0 {
+                let d = unit(msg.hwnd, 18);
+                let region = CreateRoundRectRgn(0, 0, pos.cx + 1, pos.cy + 1, d, d);
+                if region != 0 && SetWindowRgn(msg.hwnd, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+            }
+        }
+    }
+    CallNextHookEx(0, code, w, l)
+}
+
+pub(super) unsafe fn track_card_menu(m: HMENU, h: HWND, pt: POINT) -> i32 {
+    let hook = SetWindowsHookExW(
+        WH_CALLWNDPROC,
+        Some(round_popup),
+        0,
+        windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+    );
+    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, null());
+    if hook != 0 {
+        UnhookWindowsHookEx(hook);
+    }
+    id
+}
+const DIVIDER: usize = MENU.len() + 1;
 pub(super) unsafe fn populate(m: HMENU) {
     let sub = CreatePopupMenu();
     for (idx, (id, _, _)) in MENU.iter().enumerate() {
         let target = if idx < 7 { m } else { sub };
         if matches!(idx, 3 | 4 | 5 | 9) {
-            item(target, 0, "", MF_SEPARATOR);
+            AppendMenuW(target, MF_OWNERDRAW | MF_GRAYED, 0, DIVIDER as *const u16);
         }
         let (flags, key) = if *id == 22 {
             (MF_POPUP, sub as usize)
@@ -32,24 +64,57 @@ pub(super) unsafe fn populate(m: HMENU) {
 }
 pub(super) unsafe fn measure(h: HWND, l: isize) -> isize {
     let r = &mut *(l as *mut MEASUREITEMSTRUCT);
+    if r.itemData == DIVIDER {
+        r.itemWidth = 1;
+        r.itemHeight = unit(h, 9) as u32;
+        return 1;
+    }
     r.itemWidth = unit(h, if r.itemData > 7 { 238 } else { 176 }) as u32;
     r.itemHeight = unit(h, 45) as u32;
     1
 }
 pub(super) unsafe fn draw(h: HWND, l: isize) -> isize {
     let r = &*(l as *const DRAWITEMSTRUCT);
+    let dc = r.hDC;
+    let b = r.rcItem;
+    FillRect(dc, &b, GetStockObject(WHITE_BRUSH));
+    if r.itemData == DIVIDER {
+        let pad = unit(h, 14);
+        let y = (b.top + b.bottom) / 2;
+        let line = RECT {
+            left: b.left + pad,
+            right: b.right - pad,
+            top: y,
+            bottom: y + 1,
+        };
+        let brush = CreateSolidBrush(0xf0ece8);
+        FillRect(dc, &line, brush);
+        DeleteObject(brush);
+        return 1;
+    }
     let Some(&(id, label, glyph)) = MENU.get(r.itemData.wrapping_sub(1)) else {
         return 0;
     };
-    let dc = r.hDC;
-    let b = r.rcItem;
-    let bg = CreateSolidBrush(if r.itemState & ODS_SELECTED != 0 {
-        0xeaeaea
-    } else {
-        0xf9f9f9
-    });
-    FillRect(dc, &b, bg);
-    DeleteObject(bg);
+    if r.itemState & ODS_SELECTED != 0 {
+        let brush = CreateSolidBrush(0xfaf4ee);
+        let old = SelectObject(dc, brush);
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let dx = unit(h, 5);
+        let dy = unit(h, 2);
+        let d = unit(h, 14);
+        RoundRect(
+            dc,
+            b.left + dx,
+            b.top + dy,
+            b.right - dx,
+            b.bottom - dy,
+            d,
+            d,
+        );
+        SelectObject(dc, pen);
+        SelectObject(dc, old);
+        DeleteObject(brush);
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, 0x191919);
     let label = if id == 17 && common().is_some() {
@@ -654,6 +719,9 @@ pub(super) unsafe fn test_mapping(dir: &std::path::Path, file: &PathBuf) {
     row.itemData = 1;
     measure(h, &mut row as *mut _ as isize);
     assert_eq!(row.itemHeight, unit(h, 45) as u32);
+    row.itemData = DIVIDER;
+    measure(h, &mut row as *mut _ as isize);
+    assert_eq!(row.itemHeight, unit(h, 9) as u32);
     assert_ne!(
         fs::read(data("organizer.dat")).unwrap()[0] & DEFAULT_DISMISSED,
         0
@@ -661,6 +729,29 @@ pub(super) unsafe fn test_mapping(dir: &std::path::Path, file: &PathBuf) {
     fs::remove_file(data("organizer.dat")).unwrap();
     assert_eq!(GetMenuItemCount(menu), 10);
     assert_eq!(GetMenuItemCount(GetSubMenu(menu, 4)), 6);
+    // Exercise the actual native popup, including its outer window region.
+    unsafe extern "system" fn inspect_menu(h: HWND, _: u32, id: usize, _: u32) {
+        KillTimer(h, id);
+        let mut popup = 0;
+        loop {
+            popup = FindWindowExW(0, popup, 32768usize as *const u16, null());
+            assert_ne!(popup, 0, "No popup on the menu thread");
+            if GetWindowThreadProcessId(popup, null_mut())
+                == GetWindowThreadProcessId(h, null_mut())
+            {
+                break;
+            }
+        }
+        let region = CreateRectRgn(0, 0, 0, 0);
+        assert_ne!(GetWindowRgn(popup, region), 0);
+        assert_eq!(PtInRegion(region, 0, 0), 0);
+        assert_ne!(PtInRegion(region, 15, 15), 0);
+        DeleteObject(region);
+        EndMenu();
+    }
+    assert_ne!(SetTimer(h, 96, 150, Some(inspect_menu)), 0);
+    track_card_menu(menu, h, POINT { x: 100, y: 100 });
+    KillTimer(h, 96);
     DestroyMenu(menu);
     frequent(c.hwnd.get());
     record(file);
