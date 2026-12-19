@@ -487,6 +487,10 @@ pub unsafe fn toggle(h: HWND, bit: u8) {
     }
 }
 pub(super) unsafe fn exit_board() {
+    if !return_all_contents() {
+        open();
+        return;
+    }
     hide();
     if settings::checked(8) {
         settings::action(8);

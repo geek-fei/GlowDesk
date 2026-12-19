@@ -11,10 +11,14 @@ pub mod desktop_menu;
 pub mod organizer;
 use organizer::*;
 const HEADER: i32 = 44;
-const ROW: i32 = 80;
+const ROW: i32 = 122;
+const TOP: i32 = HEADER + 4;
+const BOTTOM_PAD: i32 = 10;
+const GUTTER: i32 = 16;
 const LIST_ROW: i32 = 32;
-const GRID_ICON: i32 = 30;
-const LIST_ICON: i32 = 18;
+const GRID_ICON: i32 = 54;
+const TILE: i32 = GRID_ICON + 12;
+const LIST_ICON: i32 = 20;
 const CLASS: &str = "GlowDesk.Tile";
 #[derive(Default)]
 struct Card {
@@ -28,6 +32,7 @@ struct Card {
     files: RefCell<Vec<PathBuf>>,
     icons: RefCell<HashMap<PathBuf, Icon>>,
     offset: Cell<i32>,
+    thumb_drag: Cell<Option<i32>>,
     fold: Cell<bool>,
     height: Cell<i32>,
     drag: RefCell<Option<(PathBuf, i32, i32)>>,
@@ -451,18 +456,71 @@ unsafe fn show_card(i: usize, raise: bool) {
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
     );
 }
-fn layout(c: &Card, w: i32, b: i32, n: usize, requested: i32) -> (i32, i32, i32) {
-    if c.list.get() {
-        let rows = ((b - HEADER - 6) / LIST_ROW).max(1);
-        return (1, rows, requested.clamp(0, (n as i32 - rows).max(0)));
-    }
-    grid(w, b, n, requested)
+struct Layout {
+    cols: i32,
+    row: i32,
+    view: i32,
+    limit: i32,
+    offset: i32,
+    count: usize,
 }
-fn grid(w: i32, b: i32, n: usize, requested: i32) -> (i32, i32, i32) {
-    let cols = ((w - 16) / 88).max(1);
-    let rows = ((b - HEADER - 6) / ROW).max(1);
-    let max = ((n as i32 + cols - 1) / cols - rows).max(0);
-    (cols, rows, requested.clamp(0, max))
+impl Layout {
+    fn new(list: bool, w: i32, b: i32, n: usize, offset: i32) -> Self {
+        let cols = if list {
+            1
+        } else {
+            ((w - 8 - GUTTER) / 88).max(1)
+        };
+        let row = if list { LIST_ROW } else { ROW };
+        let view = (b - TOP - BOTTOM_PAD).max(0);
+        let content = ((n as i32 + cols - 1) / cols) * row;
+        let limit = (content - view).max(0);
+        Self {
+            cols,
+            row,
+            view,
+            limit,
+            count: n,
+            offset: offset.clamp(0, limit),
+        }
+    }
+    fn range(&self) -> std::ops::Range<usize> {
+        let first = self.offset / self.row;
+        let end = (self.offset + self.view + self.row - 1) / self.row;
+        (first * self.cols) as usize..(end * self.cols) as usize
+    }
+    fn thumb(&self) -> Option<(i32, i32)> {
+        if self.limit == 0 || self.view <= 16 {
+            return None;
+        }
+        let length = ((self.view as i64 * self.view as i64) / (self.view + self.limit) as i64)
+            .max(16) as i32;
+        let travel = self.view - length;
+        let y = (self.offset as i64 * travel as i64 / self.limit as i64) as i32;
+        Some((TOP + y, length))
+    }
+    fn scroll_to(&self, y: i32, grab: i32) -> i32 {
+        let Some((_, length)) = self.thumb() else {
+            return 0;
+        };
+        let travel = self.view - length;
+        ((y - TOP - grab).clamp(0, travel) as i64 * self.limit as i64 / travel as i64) as i32
+    }
+    fn item(&self, w: i32, x: i32, y: i32) -> Option<usize> {
+        if !(8..w - GUTTER).contains(&x) || !(TOP..TOP + self.view).contains(&y) {
+            return None;
+        }
+        let col = (x - 8) * self.cols / (w - 8 - GUTTER);
+        Some((((y - TOP + self.offset) / self.row) * self.cols + col) as usize)
+    }
+}
+fn layout(c: &Card, w: i32, b: i32) -> Layout {
+    let n = if c.filter.get() == 0 {
+        c.files.borrow().len()
+    } else {
+        visible(c).len()
+    };
+    Layout::new(c.list.get(), w, b, n, c.offset.get())
 }
 unsafe fn size(h: HWND) -> (i32, i32) {
     let mut r = zeroed();
@@ -472,18 +530,9 @@ unsafe fn size(h: HWND) -> (i32, i32) {
 }
 unsafe fn hit(h: HWND, c: &Card, x: i32, y: i32) -> Option<usize> {
     let (w, b) = size(h);
-    let row = if c.list.get() { LIST_ROW } else { ROW };
-    let n = if c.filter.get() == 0 {
-        c.files.borrow().len()
-    } else {
-        visible(c).len()
-    };
-    let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
-    if x < 8 || x >= w - 8 || y < HEADER + 4 || y >= HEADER + 4 + rows * row {
-        return None;
-    }
-    let idx = ((start + (y - HEADER - 4) / row) * cols + (x - 8) * cols / (w - 16)) as usize;
-    (idx < n).then_some(idx)
+    let model = layout(c, w, b);
+    let idx = model.item(w, x, y)?;
+    (idx < model.count).then_some(idx)
 }
 // Composite at source resolution first so transparent edges blend into the actual background.
 unsafe fn smooth_icon(dc: HDC, x: i32, y: i32, size: i32, source: i32, draw: impl FnOnce(HDC)) {
@@ -653,19 +702,19 @@ unsafe fn render(h: HWND, c: &Card) {
     let tools =
         (c.inside.get() && !c.grips.get()) || (!c.fold.get() && !c.files.borrow().is_empty());
     if tools {
-        let col = colors.muted;
+        let col = island::blend(colors.muted, colors.text, 0.28);
         let hot = tooltip::active(h);
         if let Some(cx) = hot {
             surface.rect(
-                cx - s(10),
-                s(12),
-                cx + s(10),
-                s(32),
-                s(3),
+                cx - s(11),
+                s(10),
+                cx + s(11),
+                s(34),
+                s(6),
                 island::blend(colors.header, colors.text, 0.34),
             );
         }
-        surface.chevron(s(20), s(22), s(5), c.fold.get(), colors.text);
+        surface.chevron(s(20), s(22), s(6), c.fold.get(), colors.text);
         let side = s(20);
         for (cx, glyph, color) in [
             (45, if c.locked.get() { 0xe72e } else { 0xe785 }, col),
@@ -685,7 +734,7 @@ unsafe fn render(h: HWND, c: &Card) {
                 symbol(
                     tmp,
                     glyph,
-                    56,
+                    65,
                     if hot == Some(s(cx)) {
                         colors.text
                     } else {
@@ -697,8 +746,8 @@ unsafe fn render(h: HWND, c: &Card) {
         }
     }
     SetBkMode(dc, TRANSPARENT as i32);
-    let text = |x, y, x2, y2, color, t: &str, flags| {
-        let title = y == 0;
+    let text = |surface: &surface::Surface, x, y, x2, y2, color, t: &str, flags| {
+        let title = y == 0 && y2 == HEADER;
         surface.label(
             RECT {
                 left: s(x),
@@ -717,6 +766,7 @@ unsafe fn render(h: HWND, c: &Card) {
     let files = visible(c);
     let n = files.len();
     text(
+        &surface,
         if tools { 83 } else { 12 },
         0,
         w - if tools { 83 } else { 12 },
@@ -725,10 +775,9 @@ unsafe fn render(h: HWND, c: &Card) {
         &c.name.borrow(),
         center | DT_END_ELLIPSIS,
     );
-    let row = if c.list.get() { LIST_ROW } else { ROW };
     if expanded {
-        let (cols, rows, start) = layout(c, w, b, n, c.offset.get());
-        c.offset.set(start);
+        let model = Layout::new(c.list.get(), w, b, n, c.offset.get());
+        c.offset.set(model.offset);
         if n == 0 && c.filter.get() == 0 && c.source.borrow().is_none() {
             let cy = (HEADER + b) / 2;
             let side = s(34);
@@ -778,6 +827,7 @@ unsafe fn render(h: HWND, c: &Card) {
             }
         } else if n == 0 {
             text(
+                &surface,
                 0,
                 HEADER,
                 w,
@@ -791,78 +841,140 @@ unsafe fn render(h: HWND, c: &Card) {
                 center,
             );
         }
-        let first = (start * cols) as usize;
-        for (k, p) in files
-            .iter()
-            .skip(first)
-            .take((cols * rows) as usize)
-            .enumerate()
-        {
-            let x = 8 + (k as i32 % cols) * (w - 16) / cols;
-            let y = HEADER + 4 + (k as i32 / cols) * row;
-            let width = (w - 16) / cols;
-            if c.hover.get() == Some(k + first) {
-                rounded(x + 2, y, x + width - 2, y + row - 2, 10, colors.hover);
-            }
-            let cached = c.icons.borrow().get(p).map(|v| v.0);
-            let icon = cached.unwrap_or_else(|| {
-                let icon = shell_icon(p);
-                let id = icon.0;
-                let mut cache = c.icons.borrow_mut();
-                if cache.len() >= 96 {
-                    cache.clear();
+        // A separate bitmap clips both GDI icons and direct pixel writes at the viewport edges.
+        if n > 0 && model.view > 0 {
+            let view_dc = CreateCompatibleDC(dc);
+            let view = surface::Surface::new(view_dc, r.right, s(model.view));
+            let prev = SelectObject(view_dc, view.bitmap);
+            view.rect(0, 0, r.right, s(model.view), 0, colors.surface);
+            let cols = model.cols;
+            let width = (w - 8 - GUTTER) / cols;
+            let range = model.range();
+            for (k, p) in files.iter().enumerate().take(range.end).skip(range.start) {
+                let x = 8 + (k as i32 % cols) * (w - 8 - GUTTER) / cols;
+                let y = k as i32 / cols * model.row - model.offset;
+                if c.hover.get() == Some(k) {
+                    view.rect(
+                        s(x + 2),
+                        s(y),
+                        s(x + width - 2),
+                        s(y + model.row - 2),
+                        s(10),
+                        colors.hover,
+                    );
                 }
-                cache.insert(p.clone(), icon);
-                id
-            });
-            if icon != 0 {
-                let list = c.list.get();
-                let left = s(if list {
-                    x + 8
+                let cached = c.icons.borrow().get(p).map(|v| v.0);
+                let icon = cached.unwrap_or_else(|| {
+                    let icon = shell_icon(p);
+                    let id = icon.0;
+                    let mut cache = c.icons.borrow_mut();
+                    if cache.len() >= 96 {
+                        cache.clear();
+                    }
+                    cache.insert(p.clone(), icon);
+                    id
+                });
+                if icon != 0 {
+                    let list = c.list.get();
+                    if !list {
+                        let cx = x + width / 2;
+                        let hovered = c.hover.get() == Some(k);
+                        let base = if hovered {
+                            colors.hover
+                        } else {
+                            colors.surface
+                        };
+                        let face =
+                            island::blend(base, 0xffffff, if hovered { 0.11 } else { 0.075 });
+                        let tile = |pad, dy, color| {
+                            view.rect(
+                                s(cx - TILE / 2 + pad),
+                                s(y + 4 + dy + pad),
+                                s(cx + TILE / 2 - pad),
+                                s(y + 4 + TILE + dy - pad),
+                                s(16 - pad),
+                                color,
+                            )
+                        };
+                        tile(-1, 2, island::blend(base, 0, 0.04));
+                        tile(0, 2, island::blend(base, 0, 0.10));
+                        tile(0, 0, island::blend(face, colors.text, 0.10));
+                        tile(1, 0, face);
+                    }
+                    let left = s(if list {
+                        x + 8
+                    } else {
+                        x + (width - GRID_ICON) / 2
+                    });
+                    let top = s(y + if list {
+                        (LIST_ROW - LIST_ICON) / 2
+                    } else {
+                        4 + (TILE - GRID_ICON) / 2
+                    });
+                    let side = s(if list { LIST_ICON } else { GRID_ICON });
+                    let native = GetSystemMetrics(SM_CXICON).max(1);
+                    smooth_icon(view_dc, left, top, side, native, |tmp| {
+                        DrawIconEx(tmp, 0, 0, icon, native, native, 0, 0, DI_NORMAL);
+                    });
+                }
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                let label = if name.to_ascii_lowercase().ends_with(".lnk") {
+                    &name[..name.len() - 4]
                 } else {
-                    x + (width - GRID_ICON) / 2
-                });
-                let top = s(y + if list { (LIST_ROW - LIST_ICON) / 2 } else { 4 });
-                let side = s(if list { LIST_ICON } else { GRID_ICON });
-                let native = GetSystemMetrics(SM_CXICON).max(1);
-                smooth_icon(dc, left, top, side, native, |tmp| {
-                    DrawIconEx(tmp, 0, 0, icon, native, native, 0, 0, DI_NORMAL);
-                });
+                    &name
+                };
+                if c.list.get() {
+                    text(
+                        &view,
+                        x + 34,
+                        y,
+                        x + width - 8,
+                        y + LIST_ROW,
+                        colors.text,
+                        label,
+                        DT_SINGLELINE | DT_VCENTER,
+                    );
+                } else {
+                    text(
+                        &view,
+                        x + 3,
+                        y + TILE + 10,
+                        x + width - 3,
+                        y + ROW - 2,
+                        colors.text,
+                        label,
+                        DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL,
+                    );
+                }
             }
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            let label = if name.to_ascii_lowercase().ends_with(".lnk") {
-                &name[..name.len() - 4]
-            } else {
-                &name
-            };
-            if c.list.get() {
-                text(
-                    x + 34,
+            BitBlt(
+                dc,
+                s(8),
+                s(TOP),
+                s(w - GUTTER) - s(8),
+                s(model.view),
+                view_dc,
+                s(8),
+                0,
+                SRCCOPY,
+            );
+            SelectObject(view_dc, prev);
+            DeleteDC(view_dc);
+            if let Some((y, length)) = model.thumb() {
+                let shade = if c.thumb_drag.get().is_some() {
+                    0.42
+                } else {
+                    0.18
+                };
+                rounded(
+                    w - 13,
                     y,
-                    x + width - 8,
-                    y + LIST_ROW,
-                    colors.text,
-                    label,
-                    DT_SINGLELINE | DT_VCENTER,
-                );
-            } else {
-                text(
-                    x + 3,
-                    y + GRID_ICON + 8,
-                    x + width - 3,
-                    y + ROW - 2,
-                    colors.text,
-                    label,
-                    DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL,
+                    w - 8,
+                    y + length,
+                    3,
+                    island::blend(colors.surface, colors.text, shade),
                 );
             }
-        }
-        let total = (n as i32 + cols - 1) / cols;
-        if total > rows {
-            let track = b - HEADER - 12;
-            let thumb = (track * rows / total).max(12);
-            let y = HEADER + 6 + (track - thumb) * start / (total - rows);
-            fill(w - 5, y, w - 2, y + thumb, colors.accent);
         }
     }
     if c.grips.get() && !c.locked.get() && !c.fold.get() && c.motion.get().is_none() {
@@ -1099,6 +1211,12 @@ unsafe fn over_desktop(h: HWND, l: isize) -> bool {
 }
 
 unsafe fn end_drag(h: HWND, c: &Card) -> Option<PathBuf> {
+    if c.thumb_drag.take().is_some() {
+        if GetCapture() == h {
+            ReleaseCapture();
+        }
+        InvalidateRect(h, null(), 0);
+    }
     let (path, _, _) = c.drag.take()?;
     let active = c.dragging.replace(false);
     let captured = GetCapture() == h;
@@ -1126,7 +1244,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     let scale = |v: i32| v * DESIGN_DPI / GetDpiForWindow(h).max(1) as i32;
     let x = scale(l as i16 as i32);
     let y = scale((l >> 16) as i16 as i32);
-    if matches!(msg, WM_MOUSEMOVE | WM_NCMOUSEMOVE) && c.drag.borrow().is_none() {
+    if matches!(msg, WM_MOUSEMOVE | WM_NCMOUSEMOVE)
+        && c.drag.borrow().is_none()
+        && c.thumb_drag.get().is_none()
+    {
         let mut pt = POINT {
             x: l as i16 as i32,
             y: (l >> 16) as i16 as i32,
@@ -1278,6 +1399,25 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => fold(i, &c),
         WM_NCRBUTTONUP => menu(h, i, &c, None),
         WM_LBUTTONDOWN => {
+            let (width, b) = size(h);
+            if (width - GUTTER..width - 5).contains(&x) && (TOP..b - BOTTOM_PAD).contains(&y) {
+                let model = layout(&c, width, b);
+                if let Some((top, len)) = model.thumb() {
+                    SetForegroundWindow(h);
+                    SetCapture(h);
+                    if GetCapture() == h {
+                        let on_thumb = (top..top + len).contains(&y);
+                        let grab = if on_thumb { y - top } else { len / 2 };
+                        c.thumb_drag.set(Some(grab));
+                        if !on_thumb {
+                            c.offset.set(model.scroll_to(y, grab));
+                        }
+                        c.hover.set(None);
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                return 0;
+            }
             let file = hit(h, &c, x, y).and_then(|j| visible(&c).get(j).cloned());
             if let Some(p) = file {
                 if Store::current().is_ok_and(|st| st.owns(c.slot.get(), &p)) {
@@ -1296,6 +1436,15 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             end_drag(h, &c);
         }
         WM_KEYDOWN if w == VK_ESCAPE as usize => {
+            end_drag(h, &c);
+        }
+        WM_MOUSEMOVE if c.thumb_drag.get().is_some() => {
+            let (width, b) = size(h);
+            c.offset
+                .set(layout(&c, width, b).scroll_to(y, c.thumb_drag.get().unwrap()));
+            InvalidateRect(h, null(), 0);
+        }
+        WM_LBUTTONUP if c.thumb_drag.get().is_some() => {
             end_drag(h, &c);
         }
         WM_MOUSEMOVE if c.drag.borrow().is_some() => {
@@ -1341,9 +1490,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         }
         WM_MOUSEWHEEL => {
             let (width, b) = size(h);
-            let step = if (w >> 16) as i16 > 0 { -1 } else { 1 };
+            if c.fold.get() && !c.preview.get() {
+                return 0;
+            }
+            let model = layout(&c, width, b);
+            let delta = (w >> 16) as i16 as i32;
+            let step = if c.list.get() { LIST_ROW } else { ROW / 3 };
             c.offset
-                .set(layout(&c, width, b, visible(&c).len(), c.offset.get() + step).2);
+                .set((model.offset - delta * step / 120).clamp(0, model.limit));
             c.hover.set(None);
             InvalidateRect(h, null(), 0);
         }
@@ -1420,7 +1574,27 @@ pub unsafe fn test_panel() -> bool {
     SendMessageW(card(1).hwnd.get(), WM_DROPFILES, mem as usize, 0);
 
     assert_eq!(card(1).files.borrow().len(), 1);
-    card(1).list.set(true);
+    let test = card(1);
+    let h = test.hwnd.get();
+    let (width, b) = size(h);
+    let sample = test.files.borrow()[0].clone();
+    test.files.borrow_mut().resize(4, sample);
+    assert_eq!(hit(h, &test, 30, TOP + ROW + 4), Some(3));
+    render(h, &test);
+    SendMessageW(h, WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, 0);
+    assert!(test.offset.get() > 0);
+    render(h, &test);
+    let pos = |y| ((unit(h, y) as isize) << 16) | unit(h, width - 10) as isize;
+    SendMessageW(h, WM_LBUTTONDOWN, 1, pos(TOP + 40));
+    assert!(test.thumb_drag.get().is_some());
+    SendMessageW(h, WM_MOUSEMOVE, 1, pos(b));
+    SendMessageW(h, WM_LBUTTONUP, 0, pos(b));
+    assert!(test.thumb_drag.get().is_none());
+    assert_eq!(test.offset.get(), layout(&test, width, b).limit);
+    assert_eq!(hit(h, &test, 30, b - 24), Some(3));
+    test.files.borrow_mut().truncate(1);
+    test.offset.set(0);
+    test.list.set(true);
 
     for i in 0..count() {
         let c = card(i);
@@ -1613,6 +1787,20 @@ pub unsafe fn test_panel() -> bool {
     let restored = st.desktop().join("测试文件 (2).txt");
     assert_eq!(std::fs::read_to_string(&restored).unwrap(), "first");
     organizer::test_mapping(st.desktop(), &path);
+    // Exit restores every stored item, including hidden and filtered cards.
+    add();
+    accept(0, vec![path.clone()]);
+    accept(1, vec![restored.clone()]);
+    assert!(!path.exists() && !restored.exists());
+    card(0).filter.set(1);
+    ShowWindow(card(1).hwnd.get(), SW_HIDE);
+    SendMessageW(settings::ROOT.get(), desktop_menu::MESSAGE, 21, 0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    assert_eq!(std::fs::read_to_string(&restored).unwrap(), "first");
+    for i in 0..count() {
+        assert!(card(i).files.borrow().is_empty());
+        assert_eq!(IsWindowVisible(card(i).hwnd.get()), 0);
+    }
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(restored).unwrap();
     st.cleanup_test();
@@ -1647,15 +1835,28 @@ mod tests {
     }
     #[test]
     fn scroll_limits() {
-        assert_eq!(grid(390, 180, 63, 999), (4, 1, 15));
-        assert_eq!(grid(390, 180, 0, -1), (4, 1, 0));
-        assert_eq!(grid(390, 306, 12, 3), (4, 3, 0));
+        let grid = Layout::new(false, 326, 220, 4, 0);
+        assert_eq!(grid.range(), 0..6);
+        assert_eq!(grid.item(326, 40, 190), Some(3));
+        assert_eq!(grid.item(326, 40, 210), None);
+        let (top, len) = grid.thumb().unwrap();
+        assert_eq!(top, TOP);
+        let bottom = grid.scroll_to(220 - BOTTOM_PAD - len, 0);
+        assert_eq!(bottom, grid.limit);
+        let end = Layout::new(false, 326, 220, 4, 999);
+        assert_eq!(end.thumb(), Some((220 - BOTTOM_PAD - len, len)));
+        assert_eq!(end.item(326, 40, TOP), Some(0));
+        assert_eq!(end.item(326, 40, TOP + 45), Some(3));
+        assert!(Layout::new(false, 326, 220, 3, 99).thumb().is_none());
     }
     #[test]
     fn list_bounds() {
-        let c = Card::default();
-        c.list.set(true);
-        assert_eq!(layout(&c, 390, 200, 30, 33), (1, 4, 26));
+        let list = Layout::new(true, 326, 200, 30, 0);
+        assert_eq!(list.range(), 0..5);
+        assert_eq!(list.item(326, 20, 189), Some(4));
+        let end = Layout::new(true, 326, 200, 30, 9999);
+        assert_eq!(end.item(326, 20, 189), Some(29));
+        assert_eq!(end.item(326, 20, TOP - 1), None);
     }
 }
 thread_local! {static LINES:Cell<[HWND;2]>=const{Cell::new([0,0])};}
@@ -1925,12 +2126,13 @@ pub unsafe fn restore_all() {
         return;
     }
     open();
-    for i in 0..count() {
-        if !return_contents(i) {
-            return;
-        }
+    if return_all_contents() {
+        notice(h, "已将格子中收纳的文件移回个人桌面。");
     }
-    notice(h, "已将格子中收纳的文件移回个人桌面。");
+}
+unsafe fn return_all_contents() -> bool {
+    load_cards();
+    (0..count()).all(|i| return_contents(i))
 }
 unsafe fn dissolve(i: usize) {
     let c = card(i);
