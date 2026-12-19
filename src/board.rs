@@ -107,9 +107,7 @@ fn restore_cards() {
     }
 }
 pub unsafe fn add() {
-    if count() == 0 {
-        open();
-    }
+    load_cards();
     if count() >= 64 {
         notice(0, "最多可创建 64 个格子");
         return;
@@ -119,7 +117,7 @@ pub unsafe fn add() {
     }
     let i = count();
     append("新建格子".into());
-    create(i);
+    create(i, Placement::New);
     remember(i);
     show_card(i, false);
 }
@@ -324,7 +322,13 @@ fn next_origin(area: RECT, w: i32, h: i32, gap: i32, occupied: &[RECT]) -> (i32,
     (right - offset, top + offset)
 }
 
-unsafe fn position(i: usize, restore: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Placement {
+    New,
+    Restore,
+    Reset,
+}
+unsafe fn position(i: usize, placement: Placement) {
     let c = card(i);
     let h = c.hwnd.get();
     let a = work_area();
@@ -342,7 +346,7 @@ unsafe fn position(i: usize, restore: bool) {
     .max(unit(h, 134));
     let mut dims = [0, 0, w, height, 0];
     let mut saved = false;
-    if restore {
+    if placement == Placement::Restore {
         if let Some(data) = layout_file(c.slot.get()).and_then(|p| std::fs::read_to_string(p).ok())
         {
             let v: Vec<i32> = data
@@ -367,7 +371,11 @@ unsafe fn position(i: usize, restore: bool) {
         let mut occupied = Vec::new();
         for j in 0..count() {
             let other = card(j);
-            if j == i || (j > i && !other.locked.get()) {
+            // Restored windows are positioned before they are shown.
+            if j == i
+                || (j > i && !other.locked.get())
+                || (placement == Placement::New && IsWindowVisible(other.hwnd.get()) == 0)
+            {
                 continue;
             }
             let mut r = zeroed();
@@ -407,7 +415,7 @@ pub unsafe fn reset() {
         if card(i).locked.get() {
             continue;
         }
-        position(i, false);
+        position(i, Placement::Reset);
         remember(i);
     }
 }
@@ -438,7 +446,7 @@ pub unsafe fn refresh() {
 pub unsafe fn open() {
     show(true)
 }
-unsafe fn create(i: usize) {
+unsafe fn create(i: usize, placement: Placement) {
     let class = wide(CLASS);
     let wc = WNDCLASSW {
         style: CS_DBLCLKS,
@@ -473,13 +481,13 @@ unsafe fn create(i: usize) {
     card(i).hwnd.set(h);
     theme::blur(h, option(BLUR));
 
-    position(i, true);
+    position(i, placement);
 }
 unsafe fn load_cards() {
     if count() == 0 {
         restore_cards();
         for i in 0..count() {
-            create(i);
+            create(i, Placement::Restore);
         }
     }
 }
@@ -1215,7 +1223,7 @@ unsafe fn menu(h: HWND, i: usize, c: &Card, file: Option<PathBuf>) {
     }
 }
 unsafe fn organizer_action(h: HWND, id: i32) {
-    if matches!(id, 7 | 16..=20) {
+    if matches!(id, 16..=20) {
         load_cards();
     }
     match id {
@@ -1582,7 +1590,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 launch(h, &p);
             }
         }
-        WM_DISPLAYCHANGE => position(i, true),
+        WM_DISPLAYCHANGE => position(i, Placement::Restore),
         WM_CLOSE => {
             ShowWindow(h, SW_HIDE);
         }
@@ -1846,6 +1854,15 @@ pub unsafe fn test_panel() -> bool {
     SendMessageW(settings::ROOT.get(), desktop_menu::MESSAGE, 7, 0);
     assert_eq!(count(), 1);
     assert_eq!(title(0), "新建格子");
+    let check_corner = |i| {
+        let hwnd = card(i).hwnd.get();
+        let area = work_area();
+        let gap = unit(hwnd, 12);
+        let mut rect = zeroed();
+        assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+        assert_eq!((rect.right, rect.top), (area.right - gap, area.top + gap));
+    };
+    check_corner(0);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
     let restored = st.desktop().join("测试文件 (2).txt");
     assert_eq!(std::fs::read_to_string(&restored).unwrap(), "first");
@@ -1864,6 +1881,14 @@ pub unsafe fn test_panel() -> bool {
         assert!(card(i).files.borrow().is_empty());
         assert_eq!(IsWindowVisible(card(i).hwnd.get()), 0);
     }
+    let hidden = count();
+    SendMessageW(settings::ROOT.get(), desktop_menu::MESSAGE, 7, 0);
+    check_corner(hidden);
+    assert!((0..hidden).all(|i| IsWindowVisible(card(i).hwnd.get()) == 0));
+    hide();
+    settings::action(28);
+    check_corner(hidden + 1);
+    assert_eq!(IsWindowVisible(card(hidden).hwnd.get()), 0);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(restored).unwrap();
     st.cleanup_test();
