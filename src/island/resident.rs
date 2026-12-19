@@ -740,11 +740,6 @@ fn adaptive_width() {
                 let span = full.items.iter().find(|v| v.0 == item).unwrap().1;
                 surface::assert_fits(label, (size * dpi + 48) / 96, 400, span * dpi / 96);
             }
-            let title = "这是一段用于验证收起状态的长歌名 · A Long Title (Live Version)";
-            let px = 11 * dpi / 96;
-            let needed = (surface::text_width(title, px, 600) * 96 + dpi - 1) / dpi + 6;
-            assert!(needed + 116 > 348);
-            surface::assert_fits(title, px, 600, needed * dpi / 96);
             let area = RECT {
                 left: 0,
                 top: 0,

@@ -267,6 +267,14 @@ fn decode(props: &Properties) -> Result<Arc<[u8]>> {
     Ok(Arc::from(&bytes[..]))
 }
 
+pub fn preview_position(second: i64) {
+    assert!(super::settings::smoke());
+    let mut state = TRACK.lock().unwrap();
+    let song = state.as_mut().unwrap();
+    song.position = second;
+    song.millis = second * 1000;
+    song.sampled = Some(std::time::Instant::now());
+}
 pub fn preview(show: bool) {
     assert!(super::settings::smoke());
     *TRACK.lock().unwrap() = show.then(|| Track {

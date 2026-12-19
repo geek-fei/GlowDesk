@@ -1218,13 +1218,15 @@ pub unsafe fn paint(h: HWND) {
             .as_ref()
             .filter(|t| !side() && t.playing && FRAME.get() == 0 && lyrics::enabled(122))
         {
-            let margin = if show_eyes() { 80 } else { 40 };
-            let space = (limit - margin - 36 - 6).max(1);
+            // Reserve the same text area for every line, including intro and title fallback.
+            let pet = if show_eyes() { 48 } else { 0 };
+            let margin = 40 + pet;
+            let strip = (300 + pet).min(limit);
+            fit_content(h, strip);
+            let space = (strip - margin - 40).max(1);
             let px = 11 * dpi / 96;
             let measure = |text: &str| (surface::text_width(text, px, 600) * 96 + dpi - 1) / dpi;
             let line = lyrics::compact_line(song, space, measure);
-            let label = line.as_deref().unwrap_or(&song.title);
-            fit_content(h, (measure(label) + margin + 36 + 6).max(136).min(limit));
             lyric = Some((song, line, margin));
         } else {
             let layout = resident::layout(dpi, &time, &date, lunar_text, mode, playing);
@@ -1537,7 +1539,28 @@ pub unsafe fn test(h: HWND) {
     placement::dock(Edge::Top);
     resize(h);
     UpdateWindow(h);
-    assert!(compact_width() >= 136);
+    let dpi = body_dpi(h);
+    let expected = 348.min(width_limit(placement::area(), dpi));
+    assert_eq!(compact_width(), expected);
+    let mut before = zeroed();
+    GetWindowRect(h, &mut before);
+    assert_eq!(before.right - before.left, expected * dpi / 96);
+    for second in [80, 84, 87, 90, 80] {
+        media::preview_position(second);
+        InvalidateRect(h, null(), 0);
+        UpdateWindow(h);
+        let mut after = zeroed();
+        GetWindowRect(h, &mut after);
+        assert_eq!((after.left, after.right), (before.left, before.right));
+    }
+    settings::action(512);
+    UpdateWindow(h);
+    assert_eq!(
+        compact_width(),
+        300.min(width_limit(placement::area(), dpi))
+    );
+    settings::action(512);
+    UpdateWindow(h);
     assert!(EYES.get().is_some());
     placement::dock(Edge::Left);
     resize(h);
