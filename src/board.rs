@@ -286,30 +286,62 @@ unsafe fn remember(i: usize) {
         }
     }
 }
+fn next_origin(area: RECT, w: i32, h: i32, gap: i32, occupied: &[RECT]) -> (i32, i32) {
+    let right = area.right - gap - w;
+    let top = area.top + gap;
+    let fits = |x: i32, y: i32| {
+        x >= area.left
+            && x + w <= area.right
+            && y >= area.top
+            && y + h <= area.bottom - gap
+            && occupied.iter().all(|r| {
+                x + w + gap <= r.left
+                    || x >= r.right + gap
+                    || y + h + gap <= r.top
+                    || y >= r.bottom + gap
+            })
+    };
+    if let Some(last) = occupied.last() {
+        let y = last.bottom + gap;
+        if fits(last.left, y) {
+            return (last.left, y);
+        }
+    }
+    // Fill the rightmost available column first, including gaps left by removed cards.
+    let mut x = right;
+    while x >= area.left {
+        if let Some(y) = std::iter::once(top)
+            .chain(occupied.iter().map(|r| r.bottom + gap))
+            .filter(|&y| fits(x, y))
+            .min()
+        {
+            return (x, y);
+        }
+        x -= w + gap;
+    }
+    // When every column is full, stagger the headers so each card can still be moved.
+    let offset = gap * (occupied.len() as i32 % 12 + 1);
+    (right - offset, top + offset)
+}
+
 unsafe fn position(i: usize, restore: bool) {
     let c = card(i);
     let h = c.hwnd.get();
     let a = work_area();
     let gap = unit(h, 12);
     let w = unit(h, 326).min(a.right - a.left - 2 * gap);
-    let height = unit(h, 370)
-        .min((a.bottom - a.top - 3 * gap) / 2)
-        .max(unit(h, 140));
-    let columns = ((a.right - a.left - gap) / (w + gap)).max(1);
-    let col = (i as i32 / 2) % columns;
-    let row = i as i32 % 2;
-    let shift = (i as i32 / (columns * 2)) * unit(h, 18);
-    let mut dims = [
-        a.right - gap - w - col * (w + gap) - shift,
-        a.top + gap + row * (height + gap) + shift,
-        w,
-        if restore && (i > 0 || option(DEFAULT_DISMISSED)) {
-            unit(h, 190).min(height)
+    let height = unit(
+        h,
+        if i == 0 && !option(DEFAULT_DISMISSED) {
+            400
         } else {
-            height
+            220
         },
-        0,
-    ];
+    )
+    .min(a.bottom - a.top - 2 * gap)
+    .max(unit(h, 134));
+    let mut dims = [0, 0, w, height, 0];
+    let mut saved = false;
     if restore {
         if let Some(data) = layout_file(c.slot.get()).and_then(|p| std::fs::read_to_string(p).ok())
         {
@@ -321,6 +353,7 @@ unsafe fn position(i: usize, restore: bool) {
                 .filter_map(|x| x.parse::<i32>().ok())
                 .collect();
             if v.len() == 5 && v.iter().all(|x| (-50000..50000).contains(x)) {
+                saved = true;
                 dims.copy_from_slice(&v);
                 let old = |v: i32| v * GetDpiForWindow(h) as i32 / 96;
                 if [old(326), old(390), 390].contains(&v[2]) {
@@ -329,6 +362,27 @@ unsafe fn position(i: usize, restore: bool) {
                 }
             }
         }
+    }
+    if !saved {
+        let mut occupied = Vec::new();
+        for j in 0..count() {
+            let other = card(j);
+            if j == i || (j > i && !other.locked.get()) {
+                continue;
+            }
+            let mut r = zeroed();
+            if GetWindowRect(other.hwnd.get(), &mut r) != 0 {
+                // A hover preview is temporary. Use the settled height of the card.
+                r.bottom = r.top
+                    + if other.fold.get() {
+                        unit(h, HEADER)
+                    } else {
+                        other.height.get()
+                    };
+                occupied.push(r);
+            }
+        }
+        (dims[0], dims[1]) = next_origin(a, w, height, gap, &occupied);
     }
     let [x, y, w, b, f] = dims;
     let w = w.max(unit(h, 254)).min(a.right - a.left);
@@ -1545,7 +1599,16 @@ pub unsafe fn test_panel() -> bool {
     assert_eq!(title(1), "新建格子");
     let new = card(1);
     assert!(!new.fold.get() && !new.list.get() && !new.locked.get());
-    assert_eq!(new.height.get(), unit(new.hwnd.get(), 190));
+    let hwnd = new.hwnd.get();
+    assert_eq!(new.height.get(), unit(hwnd, 220));
+    let mut first = zeroed();
+    let mut second = zeroed();
+    GetWindowRect(card(0).hwnd.get(), &mut first);
+    GetWindowRect(hwnd, &mut second);
+    if first.bottom + unit(hwnd, 220) + 2 * unit(hwnd, 12) <= work_area().bottom {
+        assert_eq!(second.top - first.bottom, unit(hwnd, 12));
+        assert_eq!(second.left, first.left);
+    }
     rename(1, "测试格子");
     assert_eq!(title(1), "测试格子");
     hide();
@@ -2162,4 +2225,35 @@ unsafe fn dissolve(i: usize) {
     for j in i..count() {
         SetWindowLongPtrW(card(j).hwnd.get(), GWLP_USERDATA, (j + 1) as isize);
     }
+}
+
+#[test]
+fn new_cards_follow_actual_bottom() {
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1000,
+    };
+    let place = |cards: &[RECT]| next_origin(area, 326, 220, 12, cards);
+    let mut first = RECT {
+        left: 1582,
+        top: 12,
+        right: 1908,
+        bottom: 412,
+    };
+    assert_eq!(place(&[]), (1582, 12));
+    assert_eq!(place(&[first]), (1582, 424));
+    first.bottom = 286;
+    assert_eq!(place(&[first]), (1582, 298));
+    first.bottom = 56;
+    assert_eq!(place(&[first]), (1582, 68));
+    let second = RECT {
+        top: 68,
+        bottom: 288,
+        ..first
+    };
+    assert_eq!(place(&[first, second]), (1582, 300));
+    first.bottom = 830;
+    assert_eq!(place(&[first]), (1244, 12));
 }
